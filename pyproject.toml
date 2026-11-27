@@ -11,9 +11,13 @@ dependencies = [
     "fastapi>=0.163.1",
     "httpx>=0.28.1",
     "langchain-core>=1.8.1",
+    "langchain-openai>=1.8.1",
+    "langchain-qdrant>=1.2.0",
+    "langchain-text-splitters>=1.2.0",
     "langgraph>=1.2.22",
     "pydantic>=2.14.3",
     "pydantic-settings>=2.16.3",
+    "pypdf>=7.2.0",
     "redis>=8.1.0",
     "uvicorn[standard]>=0.54.0",
 ]

@@ -2909,6 +2909,107 @@ rollback, escalation owner, and verification.
 - Add resilience and load tests.
 - Deploy staging and validate end-to-end contracts.
 
+## 29. Mathematics classroom MVP
+
+The first implementation phase is intentionally narrow:
+
+- One subject: Mathematics
+- One teacher: Math Teacher
+- One classroom UI
+- Grade level supplied by the student profile or classroom session
+- Text chat as the primary interaction
+- PDF-backed RAG for lesson content
+- MCQs generated between lesson sections
+- Turn-based voice after text chat is stable
+
+### 29.1 MVP internal APIs
+
+The public browser APIs belong to the backend. The AI service exposes only
+internal, authenticated endpoints:
+
+- `GET /internal/v1/health/live`
+- `POST /internal/v1/chat/runs`
+- `POST /internal/v1/retrieval/search`
+- `POST /internal/v1/voice/runs`
+- `POST /internal/v1/quiz/explain`
+
+The browser must never receive or use an OpenRouter key.
+
+### 29.2 Chat request and response
+
+The backend sends the AI service:
+
+- Session and student identifiers
+- Subject and grade
+- Current lesson topic and position
+- Recent conversation history
+- Retrieved PDF chunks
+- An idempotency key
+
+The AI service returns:
+
+- Teacher answer
+- Citations
+- Optional MCQ
+- Updated lesson topic
+- Updated lesson position
+
+The backend stores the response and checks MCQ answers. The AI service never
+changes a quiz score or lesson result by itself.
+
+### 29.3 Lesson flow
+
+For a new session:
+
+1. Backend creates or resumes a classroom session.
+2. Backend requests an initial greeting from the AI service.
+3. AI service selects the first approved lesson section for the grade.
+4. Backend stores the teacher message.
+5. Frontend displays the classroom chat.
+
+For later turns:
+
+1. Student sends a message.
+2. Backend validates ownership and idempotency.
+3. Backend retrieves approved PDF chunks for subject, grade, topic, and query.
+4. AI service generates a lesson or answer using the retrieved chunks.
+5. Backend stores the teacher message and optional MCQ.
+6. Frontend renders the answer and MCQ.
+
+### 29.4 PDF source and grading
+
+PDF ingestion must preserve:
+
+- Subject
+- Grade
+- Document title
+- PDF page number
+- Publication status
+- Document version
+
+A student can receive RAG results only for published documents matching the
+student's grade and the Mathematics subject.
+
+### 29.5 Redis and persistence
+
+Redis caches only short-lived optimization data:
+
+- Retrieval results
+- Session snapshot
+- Idempotency outcomes
+- AI usage counters
+- Provider circuit state
+
+PostgreSQL is authoritative for:
+
+- Classroom sessions
+- Messages
+- Lesson position
+- MCQs
+- MCQ answers
+- PDF metadata and chunks
+- Voice job metadata
+
 ---
 
 ## 28. Definition of done

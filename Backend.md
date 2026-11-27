@@ -2367,7 +2367,94 @@ escalation owner, recovery steps, and post-incident checks.
 
 ---
 
-## 25. Definition of done
+## 25. Mathematics classroom MVP and AI repository work
+
+The initial release supports one subject and one teacher:
+
+- Subject: Mathematics
+- Teacher: Math Teacher
+- Grade level: selected when the student opens the classroom
+- Primary experience: text-based classroom chat
+- Lesson source: approved grade-specific PDFs using RAG
+- Assessment: optional MCQs between lesson sections
+- Voice: turn-based transcription and speech after the text flow is stable
+
+### 25.1 Service ownership
+
+The backend owns student authentication, classroom authorization, durable
+sessions and messages, lesson progress, PDF metadata and approval, and
+authoritative MCQ answers and scores.
+
+The AI repository owns:
+
+- An internal authenticated API used only by the backend
+- The Mathematics tutor prompt and lesson-generation workflow
+- Provider adapters and model calls; OpenRouter credentials stay here
+- PDF parsing, cleaning, chunking, embeddings, vector indexing, and retrieval
+- Retrieval filtering by approved document, subject, and student grade
+- Grade-appropriate lesson content, citations, and optional MCQ drafts
+- AI usage limits, provider failure handling, and retrieval-result caching
+- Turn-based speech transcription and synthesis in a later step
+
+The AI service does not authorize students, store authoritative classroom
+history, or decide MCQ scores. The browser never calls the AI service directly.
+
+### 25.2 Internal AI contract
+
+The backend calls versioned, service-authenticated internal endpoints:
+
+- `GET /internal/v1/health/live`
+- `POST /internal/v1/chat/runs`
+- `POST /internal/v1/retrieval/search`
+- `POST /internal/v1/voice/runs`
+- `POST /internal/v1/quiz/explain`
+
+Chat requests contain the session ID, subject, grade, current lesson topic and
+position, recent conversation history, student message, and idempotency key.
+The AI response contains the teacher answer, citation metadata, an optional
+structured MCQ draft, and the proposed next lesson topic and position. The
+backend persists these results and checks submitted answers.
+
+### 25.3 AI implementation order
+
+1. **Contract and local fake provider:** add typed request/response schemas,
+   internal service authentication, health endpoint, deterministic fake
+   responses, and contract tests that need no provider credentials.
+2. **One Mathematics tutor:** add a versioned teacher prompt and bounded
+   tutoring workflow that uses the requested grade, lesson position, recent
+   history, and student message. Return an answer and optional MCQ draft.
+3. **PDF ingestion and retrieval:** accept only backend-authorized PDF
+   references. Extract text while preserving page numbers, create chunks and
+   embeddings, index the chunks, and filter retrieval to published
+   Mathematics content for the requested grade.
+4. **Grounded classroom lesson:** retrieve context inside the AI service and
+   generate the greeting, lesson section, response, citations, and optional
+   MCQ. Return proposed progress; the backend remains authoritative for
+   persisting it.
+5. **Provider and cache:** add the configured model provider with bounded
+   timeouts and explicit errors. Cache retrieval results by document/index
+   version, subject, grade, topic, and query. Do not broadly cache
+   personalized chat answers or treat Redis as durable storage.
+6. **Voice:** after text chat and RAG pass contract and end-to-end tests, add
+   turn-based transcription and speech synthesis through internal APIs.
+
+The backend approves and publishes PDF metadata. The AI service processes and
+indexes only approved files; a PDF is not available to student retrieval until
+indexing succeeds. Redis stores derived cache and coordination data only.
+
+### 25.4 End-to-end classroom flow
+
+1. The student signs in and selects a grade in the backend UI.
+2. The backend creates or resumes the Mathematics classroom session.
+3. The backend calls the AI chat endpoint for the teacher greeting and lesson.
+4. The AI service retrieves published PDF chunks filtered by subject and grade.
+5. The AI service returns a grade-appropriate response, citations, and
+   optionally an MCQ.
+6. The backend saves the student and teacher messages and lesson position.
+7. The backend checks and stores the student's MCQ answer.
+8. The AI service can explain the result but cannot change the score.
+
+## 26. Definition of done
 
 The backend is ready for its first production release when:
 
