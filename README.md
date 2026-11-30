@@ -1,57 +1,51 @@
-## Mathematics classroom AI service
+# Gurukul AI Service
 
-This service exposes internal, service-authenticated classroom APIs. The
-browser must call the backend, never this service directly. The backend remains
-the system of record for sessions, messages, lesson progress, and MCQ scores.
+The AI service is an internal FastAPI service. For the first integration
+slice, the backend calls it over authenticated HTTP and receives one JSON
+lesson response. The local model provider defaults to `fake` so tests do not
+make paid requests.
 
-### Run locally
+## Local setup
 
-Start the local Qdrant vector database from the backend project directory:
+1. Start the backend's local Redis service from `C:\Users\shivj\Gurukul-Be`:
 
-```powershell
-Set-Location C:\Users\Admin\Gurukul-Backend
-docker compose up -d qdrant
-```
+   ```powershell
+   docker compose up -d redis
+   ```
 
-The backend Compose project stores Qdrant data in a named volume so indexed
-vectors survive AI service restarts. Local Qdrant does not require an API key.
-Then run the AI service from the Gurukul-AI directory:
+2. From this repository, create a local environment file if you do not already
+   have one:
 
-```powershell
-Set-Location C:\Users\Admin\Gurukul-AI
-uv run gurukul-ai
-```
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   ```
 
-The API runs on `http://127.0.0.1:8001`.
+3. Set `AI_SERVICE_AUTH_KEY` in this `.env` to the same locally generated
+   service secret used by the backend. Keep the existing `.env` private and
+   ignored by Git.
 
-### Internal endpoints
+4. Install the locked dependencies and run tests:
 
-- `GET /internal/v1/health/live`
-- `POST /internal/v1/retrieval/search`
-- `POST /internal/v1/chat/runs`
-- `POST /internal/v1/quiz/explain`
+   ```powershell
+   uv sync --locked
+   uv run pytest
+   uv run ruff check src tests
+   ```
 
-`Maths.pdf` is parsed at startup and split into overlapping lesson chunks.
-LangChain embeddings index those chunks in Qdrant, with grade, lesson, and PDF
-page metadata. Retrieval uses Qdrant vector similarity and a grade filter,
-preserves citation metadata, and excludes answer-key pages. The PDF content
-hash and embedding model identify the persistent index, so an unchanged index
-is reused after service restarts. Chat automatically retrieves lesson context;
-the backend may also supply approved, grade-tagged `retrieved_chunks`.
+5. Start the service:
 
-The chat-generation provider defaults to `fake` for local development.
-Semantic PDF retrieval uses OpenRouter embeddings by default, so the first
-indexing run requires an OpenRouter API key and makes embedding requests for
-the PDF. Qdrant defaults to `http://localhost:6333`; set `QDRANT_URL` and
-optionally `QDRANT_API_KEY` when using a hosted instance.
-Tests can inject deterministic embeddings and do not call external services.
+   ```powershell
+   uv run uvicorn gurukul_ai.main:app --host 127.0.0.1 --port 8001 --reload
+   ```
 
-Set `OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`, and
-`OPENROUTER_EMBEDDING_MODEL` in `.env` for vector indexing. To use OpenRouter
-for answer generation too, set `AI_PROVIDER=openrouter` and configure
-`OPENROUTER_MODEL`. These model identifiers are operator configuration, never
-client input. Never commit `.env` or expose provider credentials to the
-backend or browser.
+6. Check service liveness in another PowerShell window:
 
-Set `AI_SERVICE_AUTH_KEY` in `.env` to the same value configured in the
-backend. In production, configure Redis for cross-instance idempotency.
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8001/internal/v1/health/live
+   ```
+
+Use the fake provider for the first backend-to-AI contract test. To enable a
+real OpenRouter call later, set `AI_PROVIDER=openrouter`, configure a newly
+issued `OPENROUTER_API_KEY`, then restart the service. This test slice selects
+`openai/gpt-4o-mini` in code; no model setting is required in `.env`. Never use
+a revoked key or put provider credentials in the backend or frontend.
