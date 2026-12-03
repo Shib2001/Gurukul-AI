@@ -27,6 +27,19 @@ class AIStudentContext(BaseModel):
     learning_preferences: list[str] = Field(default_factory=list, max_length=20)
 
 
+class AIRetrievedSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(min_length=1, max_length=100)
+    document_id: str = Field(min_length=1, max_length=100)
+    document_title: str = Field(min_length=1, max_length=300)
+    page_number: int | None = Field(default=None, ge=1)
+    grade_level: int = Field(ge=1, le=10)
+    lesson_number: int | None = Field(default=None, ge=1)
+    lesson_title: str | None = Field(default=None, max_length=300)
+    content: str = Field(min_length=1, max_length=8000)
+
+
 class AIChatLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -50,6 +63,7 @@ class AIChatRunRequest(BaseModel):
     student_context: AIStudentContext
     messages: list[AIChatMessage] = Field(max_length=MAX_CONTEXT_MESSAGES)
     lesson_state: dict[str, object] | None = None
+    retrieved_context: list[AIRetrievedSource] = Field(default_factory=list, max_length=8)
     limits: AIChatLimits = Field(default_factory=AIChatLimits)
     policy_versions: dict[str, str] = Field(
         default_factory=lambda: {
@@ -163,3 +177,4 @@ class ModelOutput(BaseModel):
     next_action: Literal["ask_question", "continue", "reteach", "clarify", "complete"]
     safety_status: Literal["allowed", "blocked"] = "allowed"
     safety_flags: list[str] = Field(default_factory=list)
+    citation_ids: list[str] = Field(default_factory=list, max_length=8)

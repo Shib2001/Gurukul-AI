@@ -1,12 +1,17 @@
+import asyncio
 import hmac
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from langchain_core.embeddings import Embeddings
+from langchain_openai import OpenAIEmbeddings
 from pydantic import ValidationError
+from qdrant_client import QdrantClient
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -20,10 +25,17 @@ from gurukul_ai.providers import (
     ProviderFailure,
     to_run_response,
 )
+from gurukul_ai.retrieval import MathsPdfIndex
 from gurukul_ai.schemas import (
+    AIChatContent,
     AIChatRunRequest,
     AIChatRunResponse,
     AIErrorResponse,
+    AIModelInfo,
+    AIRetrievedSource,
+    AISafetyResult,
+    AIUsage,
+    LessonProgress,
 )
 
 
@@ -45,10 +57,46 @@ def _error_response(
     return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
 
 
+def _out_of_lesson_response(payload: AIChatRunRequest) -> AIChatRunResponse:
+    lesson_state = payload.lesson_state or {}
+    topic = lesson_state.get("topic")
+    if not isinstance(topic, str) or not topic.strip():
+        topic = "Current lesson"
+
+    return AIChatRunResponse(
+        contract_version=payload.contract_version,
+        run_id=f"run_{uuid4().hex}",
+        status="completed",
+        content=AIChatContent(
+            text=(
+                "Sorry, I can't help with that question. I'm your Mathematics "
+                f"teacher for grade {payload.student_context.grade_level}. "
+                "Please ask me something related to the current lesson."
+            ),
+            format="text",
+        ),
+        citations=[],
+        safety=AISafetyResult(status="allowed"),
+        usage=AIUsage(input_tokens=0, output_tokens=0, estimated_cost=None),
+        model=AIModelInfo(logical_route="off_topic_fallback"),
+        lesson_progress=LessonProgress(
+            topic=topic,
+            phase="teaching",
+            understanding="unclear",
+            next_action="clarify",
+        ),
+        policy_versions=payload.policy_versions,
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     provider: LessonProvider | None = None,
     run_store: RunStore | None = None,
+    *,
+    embeddings: Embeddings | None = None,
+    vector_db_client: QdrantClient | None = None,
+    lesson_index: MathsPdfIndex | None = None,
 ) -> FastAPI:
     service_settings = settings or get_settings()
 
@@ -56,6 +104,7 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         application.state.http_client = httpx.AsyncClient()
         redis_client: Redis | None = None
+        qdrant_client: QdrantClient | None = vector_db_client
         try:
             if run_store is None:
                 redis_client = Redis.from_url(
@@ -73,17 +122,67 @@ def create_app(
             elif service_settings.AI_PROVIDER == "fake":
                 application.state.provider = FakeLessonProvider()
             else:
-                if not service_settings.OPENROUTER_API_KEY.get_secret_value():
-                    raise RuntimeError("OPENROUTER_API_KEY must be configured")
+                api_key = service_settings.OPENROUTER_API_KEY.get_secret_value()
+                if not api_key or api_key.casefold().startswith("replace"):
+                    raise RuntimeError(
+                        "A real OPENROUTER_API_KEY must be configured"
+                    )
+                if service_settings.OPENROUTER_MODEL.casefold().startswith("replace"):
+                    raise RuntimeError(
+                        "OPENROUTER_MODEL must be set to a valid model identifier"
+                    )
                 application.state.provider = OpenRouterLessonProvider(
                     application.state.http_client,
                     service_settings,
+                )
+
+            if lesson_index is not None:
+                application.state.lesson_index = lesson_index
+            else:
+                if embeddings is not None:
+                    embedding_function = embeddings
+                else:
+                    api_key = service_settings.OPENROUTER_API_KEY.get_secret_value()
+                    if not api_key or api_key.startswith("replace"):
+                        raise RuntimeError(
+                            "A real OPENROUTER_API_KEY is required to index Maths.pdf"
+                        )
+                    embedding_function = OpenAIEmbeddings(
+                        model=service_settings.OPENROUTER_EMBEDDING_MODEL,
+                        api_key=api_key,
+                        base_url=service_settings.OPENROUTER_BASE_URL,
+                        http_async_client=application.state.http_client,
+                        check_embedding_ctx_length=False,
+                        chunk_size=64,
+                        max_retries=1,
+                    )
+
+                if qdrant_client is None:
+                    qdrant_client = QdrantClient(
+                        url=service_settings.QDRANT_URL,
+                        api_key=(
+                            service_settings.QDRANT_API_KEY.get_secret_value()
+                            or None
+                        ),
+                    )
+                application.state.lesson_index = await MathsPdfIndex.from_pdf(
+                    service_settings.MATHS_PDF_PATH,
+                    embedding_function,
+                    qdrant_client,
+                    collection_name=service_settings.QDRANT_COLLECTION_NAME,
+                    embedding_id=(
+                        f"{service_settings.EMBEDDING_PROVIDER}:"
+                        f"{service_settings.OPENROUTER_BASE_URL}:"
+                        f"{service_settings.OPENROUTER_EMBEDDING_MODEL}"
+                    ),
                 )
             yield
         finally:
             await application.state.http_client.aclose()
             if redis_client is not None:
                 await redis_client.aclose()
+            if vector_db_client is None and qdrant_client is not None:
+                await asyncio.to_thread(qdrant_client.close)
 
     application = FastAPI(
         title="Gurukul AI Service",
@@ -113,7 +212,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> None:
         expected = service_settings.AI_SERVICE_AUTH_KEY.get_secret_value()
-        if not expected or expected == "replace-me":
+        if not expected or expected.casefold().startswith("replace"):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="AI service authentication is not configured",
@@ -176,11 +275,73 @@ def create_app(
             )
 
         async def execute() -> AIChatRunResponse:
+            latest_student_message = next(
+                (
+                    message.content
+                    for message in reversed(payload.messages)
+                    if message.role == "user"
+                ),
+                "",
+            )
+            lesson_topic = str((payload.lesson_state or {}).get("topic", ""))
+            lesson_index: MathsPdfIndex = request.app.state.lesson_index
+            if latest_student_message:
+                previous_assistant_message = next(
+                    (
+                        message.content
+                        for message in reversed(payload.messages)
+                        if message.role == "assistant"
+                    ),
+                    "",
+                )
+                relevance_query = latest_student_message
+                if (
+                    len(latest_student_message.split()) <= 4
+                    and not latest_student_message.rstrip().endswith(("?", "!"))
+                    and previous_assistant_message
+                ):
+                    relevance_query = (
+                        f"{previous_assistant_message}\n{latest_student_message}"
+                    )
+
+                sources, is_current_lesson_question = (
+                    await lesson_index.search_current_lesson(
+                        relevance_query,
+                        lesson_topic,
+                        int(payload.student_context.grade_level),
+                    )
+                )
+                if not is_current_lesson_question:
+                    return _out_of_lesson_response(payload)
+            else:
+                retrieval_query = "\n".join(
+                    part
+                    for part in (
+                        lesson_topic,
+                        (
+                            f"Grade {payload.student_context.grade_level} "
+                            "Mathematics lesson"
+                        ),
+                    )
+                    if part.strip()
+                )
+                sources = await lesson_index.search(
+                    retrieval_query,
+                    int(payload.student_context.grade_level),
+                )
+
+            retrieved_context = [
+                AIRetrievedSource.model_validate(source.model_dump())
+                for source in sources
+            ]
+            grounded_request = payload.model_copy(
+                update={"retrieved_context": retrieved_context}
+            )
             provider_result = await run_lesson_graph(
-                payload,
+                grounded_request,
                 request.app.state.provider,
             )
-            data = to_run_response(payload, provider_result)
+            data = to_run_response(grounded_request, provider_result)
             try:
                 return AIChatRunResponse.model_validate(data)
             except ValidationError as error:

@@ -18,6 +18,8 @@ LESSON_HEADING = re.compile(r"(?m)^\s*Lesson\s+(\d+)\s*:\s*(.+?)\s*$")
 GRADE_FOOTER = re.compile(r"(?im)^\s*Grade\s+(\d+)\s+Page\s+\d+\s*$")
 GRADE_TITLE = re.compile(r"(?im)^\s*Grade\s+(\d+)\s*(?:[-:]\s*Answer Key)?\s*$")
 ANSWER_KEY = re.compile(r"\banswer\s+key\b", re.IGNORECASE)
+MIN_CURRENT_TOPIC_SCORE = 0.60
+MIN_QUESTION_RELEVANCE_SCORE = 0.65
 
 
 class MathsPdfIndex:
@@ -294,25 +296,90 @@ class MathsPdfIndex:
         results = await self._vector_store.asimilarity_search(
             search_query,
             k=top_k,
-            filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="metadata.grade_level",
-                        match=models.MatchValue(value=grade_level),
-                    )
-                ]
-            ),
+            filter=self._grade_filter(grade_level),
         )
-        return [
-            RetrievedChunk(
-                source_id=str(document.metadata["source_id"]),
-                document_id=str(document.metadata["document_id"]),
-                document_title=str(document.metadata["document_title"]),
-                page_number=int(document.metadata["page_number"]),
-                content=document.page_content,
-                grade_level=int(document.metadata["grade_level"]),
-                lesson_number=int(document.metadata["lesson_number"]),
-                lesson_title=str(document.metadata["lesson_title"]),
+        return [self._to_retrieved_chunk(document) for document in results]
+
+    async def search_current_lesson(
+        self,
+        query: str,
+        lesson_topic: str,
+        grade_level: int,
+        *,
+        top_k: int = 4,
+    ) -> tuple[list[RetrievedChunk], bool]:
+        if not 1 <= grade_level <= 10:
+            raise ValueError("grade_level must be between 1 and 10")
+        if not 1 <= top_k <= 8:
+            raise ValueError("top_k must be between 1 and 8")
+        if not query.strip() or not lesson_topic.strip():
+            return [], False
+
+        topic_matches = await self._vector_store.asimilarity_search_with_relevance_scores(
+            lesson_topic,
+            k=1,
+            filter=self._grade_filter(grade_level),
+        )
+        if (
+            not topic_matches
+            or topic_matches[0][1] < MIN_CURRENT_TOPIC_SCORE
+        ):
+            return [], False
+
+        active_lesson_title = topic_matches[0][0].metadata.get("lesson_title")
+        if not isinstance(active_lesson_title, str) or not active_lesson_title:
+            return [], False
+
+        lesson_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="metadata.grade_level",
+                    match=models.MatchValue(value=grade_level),
+                ),
+                models.FieldCondition(
+                    key="metadata.lesson_title",
+                    match=models.MatchValue(value=active_lesson_title),
+                ),
+            ]
+        )
+        question_matches = (
+            await self._vector_store.asimilarity_search_with_relevance_scores(
+                query,
+                k=top_k,
+                filter=lesson_filter,
             )
-            for document in results
-        ]
+        )
+        if (
+            not question_matches
+            or question_matches[0][1] < MIN_QUESTION_RELEVANCE_SCORE
+        ):
+            return [], False
+
+        return [
+            self._to_retrieved_chunk(document)
+            for document, _score in question_matches
+        ], True
+
+    @staticmethod
+    def _grade_filter(grade_level: int) -> models.Filter:
+        return models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="metadata.grade_level",
+                    match=models.MatchValue(value=grade_level),
+                )
+            ]
+        )
+
+    @staticmethod
+    def _to_retrieved_chunk(document: Document) -> RetrievedChunk:
+        return RetrievedChunk(
+            source_id=str(document.metadata["source_id"]),
+            document_id=str(document.metadata["document_id"]),
+            document_title=str(document.metadata["document_title"]),
+            page_number=int(document.metadata["page_number"]),
+            content=document.page_content,
+            grade_level=int(document.metadata["grade_level"]),
+            lesson_number=int(document.metadata["lesson_number"]),
+            lesson_title=str(document.metadata["lesson_title"]),
+        )

@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr
@@ -14,6 +15,18 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OPENROUTER_API_KEY", "OPEN_ROUTER"),
     )
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+    EMBEDDING_PROVIDER: Literal["openrouter"] = "openrouter"
+    OPENROUTER_EMBEDDING_MODEL: str = "openai/text-embedding-3-small"
+    MATHS_PDF_PATH: Path = Path("Maths.pdf")
+    QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_API_KEY: SecretStr = SecretStr("")
+    QDRANT_COLLECTION_NAME: str = Field(
+        default="gurukul_maths_lessons",
+        min_length=1,
+        max_length=100,
+        pattern=r"^[a-zA-Z0-9_-]+$",
+    )
     REDIS_URL: str = "redis://localhost:6379/1"
     AI_IDEMPOTENCY_TTL_SECONDS: int = Field(default=86_400, ge=60, le=604_800)
 
