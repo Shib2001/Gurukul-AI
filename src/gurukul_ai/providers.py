@@ -112,6 +112,12 @@ class FakeLessonProvider:
 def _system_prompt(request: AIChatRunRequest) -> str:
     grade = request.student_context.grade_level
     language = request.student_context.language
+    interaction_state = (request.lesson_state or {}).get(
+        "interaction_state", "lesson"
+    )
+    end_lesson_requested = (request.lesson_state or {}).get(
+        "end_lesson_requested", False
+    )
     if request.operation == "lesson_start":
         lesson_guidance = (
             "Begin a lesson: warmly introduce one manageable Maths concept, "
@@ -119,12 +125,44 @@ def _system_prompt(request: AIChatRunRequest) -> str:
             "check-for-understanding "
             "question. Do not ask what the student wants to learn."
         )
+    elif end_lesson_requested:
+        lesson_guidance = (
+            "The student has explicitly asked to end the lesson. End the current "
+            "lesson now and generate its final quiz. Use the recent conversation "
+            "to choose only concepts that were actually taught or discussed, "
+            "and use the supplied PDF passages to verify the questions and "
+            "answers. Set phase to completed, next_action to complete, and "
+            "interaction_state to lesson. Do not continue teaching or ask the "
+            "student to confirm."
+        )
+    elif interaction_state == "awaiting_resume":
+        lesson_guidance = (
+            "The lesson is paused while you help with a student's separate "
+            "question. If the latest student message clearly agrees to resume, "
+            "acknowledge briefly and continue the saved lesson exactly where it "
+            "paused; set interaction_state to lesson. If the student asks a "
+            "follow-up, says they are not ready, or their intent is unclear, "
+            "answer or clarify their question, then ask exactly: "
+            "'Did that answer your question? Would you like to continue our "
+            "lesson?' Keep interaction_state as awaiting_resume. Do not advance "
+            "or complete the lesson while it is paused."
+        )
     else:
         lesson_guidance = (
             "Continue the saved lesson. Assess only the student's latest reply "
             "as correct, partial, incorrect, or unclear. Advance one small step "
             "when correct, reteach more simply when incorrect, and ask a focused "
-            "clarification when partial or unclear. Ask one question at a time."
+            "clarification when partial or unclear. Ask one question at a time. "
+            "If the student is answering your last lesson question, continue the "
+            "lesson normally. If the student asks a separate Maths question, "
+            "answer it briefly without advancing the saved lesson, then ask "
+            "exactly: 'Did that answer your question? Would you like to continue "
+            "our lesson?' Set interaction_state to awaiting_resume. If the "
+            "student asks to pause without a question, acknowledge the pause, "
+            "invite them to ask their question, and set interaction_state to "
+            "awaiting_resume. If they ask about something outside Mathematics, "
+            "briefly explain that you can help with Maths and invite them to "
+            "resume the lesson or ask a Maths question."
         )
 
     return (
@@ -141,12 +179,24 @@ def _system_prompt(request: AIChatRunRequest) -> str:
         "in those passages when relevant, and cite only their listed source "
         "IDs. If no passage supports an answer, do not invent a citation. "
         "Return only a JSON object with fields: "
-        "text, topic, phase, understanding, next_action, safety_status, "
-        "safety_flags, citation_ids. citation_ids must be an array of supplied "
-        "source IDs. phase must be teaching, checking_understanding, or "
+        "text, topic, phase, understanding, next_action, interaction_state, "
+        "safety_status, safety_flags, citation_ids, mcqs. interaction_state "
+        "must be lesson or awaiting_resume. citation_ids must be an array of "
+        "supplied source IDs. phase must be teaching, checking_understanding, or "
         "completed; understanding must be not_assessed, correct, partial, "
         "incorrect, or unclear; next_action must be ask_question, continue, "
-        "reteach, clarify, or complete; safety_status must be allowed or blocked."
+        "reteach, clarify, or complete; safety_status must be allowed or blocked. "
+        "If and only if phase is completed, return 4 or 5 MCQs in mcqs. Each MCQ "
+        "must have question, exactly four options with unique id and text, "
+        "correct_option_id, explanation, and citation_ids. Base every question, "
+        "option, correct answer, and explanation on concepts actually taught in "
+        "the conversation and facts supported by the supplied passages for the "
+        "current lesson. Do not test untaught concepts. Each MCQ citation_ids "
+        "must contain one or more "
+        "source IDs from those passages. For every other phase, mcqs must be []. "
+        "Do not mark a lesson completed just to produce a quiz. When "
+        "interaction_state is awaiting_resume and end_lesson_requested is not "
+        "true, phase must not be completed and mcqs must be []."
     )
 
 
@@ -298,7 +348,13 @@ def to_run_response(
         source.source_id: source for source in request.retrieved_context
     }
     unknown_source_ids = set(output.citation_ids) - set(sources_by_id)
-    if unknown_source_ids:
+    unknown_mcq_source_ids = {
+        source_id
+        for mcq in output.mcqs
+        for source_id in mcq.citation_ids
+        if source_id not in sources_by_id
+    }
+    if unknown_source_ids or unknown_mcq_source_ids:
         raise ProviderFailure(
             "AI_INTERNAL_ERROR",
             "The AI provider cited lesson material that was not retrieved.",
@@ -337,5 +393,7 @@ def to_run_response(
             "understanding": output.understanding,
             "next_action": output.next_action,
         },
+        "interaction_state": output.interaction_state,
+        "mcqs": [mcq.model_dump(mode="json") for mcq in output.mcqs],
         "policy_versions": request.policy_versions,
     }

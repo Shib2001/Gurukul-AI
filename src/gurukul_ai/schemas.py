@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 CONTRACT_VERSION = "2026-01"
 MAX_CONTEXT_MESSAGES = 12
 MAX_MESSAGE_LENGTH = 4000
-MAX_OUTPUT_TOKENS = 700
+MAX_OUTPUT_TOKENS = 1800
 MAX_DEADLINE_MS = 20_000
 
 
@@ -125,6 +125,34 @@ class AIModelInfo(BaseModel):
     logical_route: str
 
 
+class AIQuizOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=10)
+    text: str = Field(min_length=1, max_length=300)
+
+
+class AIQuizQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=800)
+    options: list[AIQuizOption] = Field(min_length=4, max_length=4)
+    correct_option_id: str = Field(min_length=1, max_length=10)
+    explanation: str = Field(min_length=1, max_length=1000)
+    citation_ids: list[str] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def validate_options_and_citations(self) -> Self:
+        option_ids = [option.id for option in self.options]
+        if len(set(option_ids)) != len(option_ids):
+            raise ValueError("MCQ option IDs must be unique")
+        if self.correct_option_id not in option_ids:
+            raise ValueError("correct_option_id must reference one of the options")
+        if len(set(self.citation_ids)) != len(self.citation_ids):
+            raise ValueError("MCQ citation IDs must be unique")
+        return self
+
+
 class AIChatRunResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -137,12 +165,23 @@ class AIChatRunResponse(BaseModel):
     usage: AIUsage
     model: AIModelInfo
     lesson_progress: LessonProgress
+    interaction_state: Literal["lesson", "awaiting_resume"] = "lesson"
+    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=5)
     policy_versions: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_terminal_result(self) -> Self:
         if self.status == "blocked" and self.safety.status != "blocked":
             raise ValueError("Blocked AI runs must include a blocked safety result")
+        if self.lesson_progress.phase == "completed" and not 4 <= len(self.mcqs) <= 5:
+            raise ValueError("Completed lessons must include four or five MCQs")
+        if self.lesson_progress.phase != "completed" and self.mcqs:
+            raise ValueError("MCQs may only be included when a lesson is completed")
+        if (
+            self.interaction_state == "awaiting_resume"
+            and self.lesson_progress.phase == "completed"
+        ):
+            raise ValueError("A paused lesson cannot be completed")
         return self
 
 
@@ -175,6 +214,18 @@ class ModelOutput(BaseModel):
     phase: Literal["teaching", "checking_understanding", "completed"]
     understanding: Literal["not_assessed", "correct", "partial", "incorrect", "unclear"]
     next_action: Literal["ask_question", "continue", "reteach", "clarify", "complete"]
+    interaction_state: Literal["lesson", "awaiting_resume"] = "lesson"
     safety_status: Literal["allowed", "blocked"] = "allowed"
     safety_flags: list[str] = Field(default_factory=list)
     citation_ids: list[str] = Field(default_factory=list, max_length=8)
+    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode="after")
+    def validate_mcqs_for_lesson_phase(self) -> Self:
+        if self.phase == "completed" and not 4 <= len(self.mcqs) <= 5:
+            raise ValueError("Completed lessons must include four or five MCQs")
+        if self.phase != "completed" and self.mcqs:
+            raise ValueError("MCQs may only be generated for a completed lesson")
+        if self.interaction_state == "awaiting_resume" and self.phase == "completed":
+            raise ValueError("A paused lesson cannot be completed")
+        return self

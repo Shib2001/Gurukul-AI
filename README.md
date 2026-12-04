@@ -49,6 +49,11 @@ to the source lesson and PDF page.
 For lesson turns, the student's message must match the active lesson's
 grade-scoped PDF content. Unrelated questions receive a fixed scope reminder
 without calling the chat model, and do not advance the lesson position.
+When the model marks the active lesson complete, the AI response includes
+four or five multiple-choice questions grounded in that lesson's retrieved
+passages. Their source IDs are validated before the response is sent to the
+backend, which stores the correct answers privately and scores student
+submissions.
 
 The backend runs in Docker and reaches the AI service through
 `host.docker.internal:8001`; therefore the AI server must listen on

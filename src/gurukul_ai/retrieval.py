@@ -306,7 +306,7 @@ class MathsPdfIndex:
         lesson_topic: str,
         grade_level: int,
         *,
-        top_k: int = 4,
+        top_k: int = 8,
     ) -> tuple[list[RetrievedChunk], bool]:
         if not 1 <= grade_level <= 10:
             raise ValueError("grade_level must be between 1 and 10")

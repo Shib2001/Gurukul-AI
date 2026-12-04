@@ -2,7 +2,6 @@ import asyncio
 import hmac
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -27,15 +26,10 @@ from gurukul_ai.providers import (
 )
 from gurukul_ai.retrieval import MathsPdfIndex
 from gurukul_ai.schemas import (
-    AIChatContent,
     AIChatRunRequest,
     AIChatRunResponse,
     AIErrorResponse,
-    AIModelInfo,
     AIRetrievedSource,
-    AISafetyResult,
-    AIUsage,
-    LessonProgress,
 )
 
 
@@ -55,38 +49,6 @@ def _error_response(
         }
     )
     return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
-
-
-def _out_of_lesson_response(payload: AIChatRunRequest) -> AIChatRunResponse:
-    lesson_state = payload.lesson_state or {}
-    topic = lesson_state.get("topic")
-    if not isinstance(topic, str) or not topic.strip():
-        topic = "Current lesson"
-
-    return AIChatRunResponse(
-        contract_version=payload.contract_version,
-        run_id=f"run_{uuid4().hex}",
-        status="completed",
-        content=AIChatContent(
-            text=(
-                "Sorry, I can't help with that question. I'm your Mathematics "
-                f"teacher for grade {payload.student_context.grade_level}. "
-                "Please ask me something related to the current lesson."
-            ),
-            format="text",
-        ),
-        citations=[],
-        safety=AISafetyResult(status="allowed"),
-        usage=AIUsage(input_tokens=0, output_tokens=0, estimated_cost=None),
-        model=AIModelInfo(logical_route="off_topic_fallback"),
-        lesson_progress=LessonProgress(
-            topic=topic,
-            phase="teaching",
-            understanding="unclear",
-            next_action="clarify",
-        ),
-        policy_versions=payload.policy_versions,
-    )
 
 
 def create_app(
@@ -284,35 +246,77 @@ def create_app(
                 "",
             )
             lesson_topic = str((payload.lesson_state or {}).get("topic", ""))
+            interaction_state = (payload.lesson_state or {}).get(
+                "interaction_state", "lesson"
+            )
+            end_lesson_requested = (payload.lesson_state or {}).get(
+                "end_lesson_requested", False
+            )
+            grade_level = int(payload.student_context.grade_level)
             lesson_index: MathsPdfIndex = request.app.state.lesson_index
             if latest_student_message:
-                previous_assistant_message = next(
-                    (
-                        message.content
-                        for message in reversed(payload.messages)
-                        if message.role == "assistant"
-                    ),
-                    "",
-                )
-                relevance_query = latest_student_message
-                if (
-                    len(latest_student_message.split()) <= 4
-                    and not latest_student_message.rstrip().endswith(("?", "!"))
-                    and previous_assistant_message
-                ):
-                    relevance_query = (
-                        f"{previous_assistant_message}\n{latest_student_message}"
-                    )
-
-                sources, is_current_lesson_question = (
-                    await lesson_index.search_current_lesson(
-                        relevance_query,
+                if end_lesson_requested:
+                    sources, _ = await lesson_index.search_current_lesson(
                         lesson_topic,
-                        int(payload.student_context.grade_level),
+                        lesson_topic,
+                        grade_level,
                     )
-                )
-                if not is_current_lesson_question:
-                    return _out_of_lesson_response(payload)
+                    if not sources:
+                        sources = await lesson_index.search(
+                            lesson_topic,
+                            grade_level,
+                        )
+                elif interaction_state == "awaiting_resume":
+                    lesson_sources, _ = await lesson_index.search_current_lesson(
+                        lesson_topic,
+                        lesson_topic,
+                        grade_level,
+                    )
+                    if not lesson_sources:
+                        lesson_sources = await lesson_index.search(
+                            lesson_topic,
+                            grade_level,
+                        )
+                    question_sources = await lesson_index.search(
+                        latest_student_message,
+                        grade_level,
+                    )
+                    sources_by_id = {
+                        source.source_id: source
+                        for source in [*lesson_sources, *question_sources]
+                    }
+                    sources = list(sources_by_id.values())[:8]
+                else:
+                    previous_assistant_message = next(
+                        (
+                            message.content
+                            for message in reversed(payload.messages)
+                            if message.role == "assistant"
+                        ),
+                        "",
+                    )
+                    relevance_query = latest_student_message
+                    if (
+                        len(latest_student_message.split()) <= 4
+                        and not latest_student_message.rstrip().endswith(("?", "!"))
+                        and previous_assistant_message
+                    ):
+                        relevance_query = (
+                            f"{previous_assistant_message}\n{latest_student_message}"
+                        )
+
+                    sources, is_current_lesson_question = (
+                        await lesson_index.search_current_lesson(
+                            relevance_query,
+                            lesson_topic,
+                            grade_level,
+                        )
+                    )
+                    if not is_current_lesson_question:
+                        sources = await lesson_index.search(
+                            latest_student_message,
+                            grade_level,
+                        )
             else:
                 retrieval_query = "\n".join(
                     part
@@ -327,7 +331,7 @@ def create_app(
                 )
                 sources = await lesson_index.search(
                     retrieval_query,
-                    int(payload.student_context.grade_level),
+                    grade_level,
                 )
 
             retrieved_context = [

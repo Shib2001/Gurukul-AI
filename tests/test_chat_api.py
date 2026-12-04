@@ -17,9 +17,11 @@ from gurukul_ai.main import create_app
 from gurukul_ai.providers import (
     OPENROUTER_MODEL,
     FakeLessonProvider,
+    ModelOutput,
     OpenRouterLessonProvider,
     ProviderFailure,
     ProviderResult,
+    _system_prompt,
     to_run_response,
 )
 from gurukul_ai.schemas import AIChatRunRequest, AIRetrievedSource
@@ -63,6 +65,42 @@ class CountingProvider:
         return await FakeLessonProvider().generate(request)
 
 
+class CompletedLessonProvider(CountingProvider):
+    def __init__(self, question_count: int = 4) -> None:
+        super().__init__()
+        self.question_count = question_count
+
+    async def generate(self, _request: AIChatRunRequest) -> ProviderResult:
+        self.calls += 1
+        return ProviderResult(
+            output=ModelOutput(
+                text="You have completed this lesson.",
+                topic="Adding fractions",
+                phase="completed",
+                understanding="correct",
+                next_action="complete",
+                mcqs=[
+                    {
+                        "question": f"Question {index}?",
+                        "options": [
+                            {"id": "A", "text": "Correct"},
+                            {"id": "B", "text": "Incorrect"},
+                            {"id": "C", "text": "Incorrect"},
+                            {"id": "D", "text": "Incorrect"},
+                        ],
+                        "correct_option_id": "A",
+                        "explanation": "This follows from the lesson passage.",
+                        "citation_ids": ["maths-source-1"],
+                    }
+                    for index in range(1, self.question_count + 1)
+                ],
+            ),
+            input_tokens=20,
+            output_tokens=150,
+            estimated_cost=0.001,
+        )
+
+
 class DeterministicEmbeddings(Embeddings):
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [self.embed_query(text) for text in texts]
@@ -94,12 +132,16 @@ class EmptyLessonIndex:
 
 
 class RelevantLessonIndex(EmptyLessonIndex):
+    def __init__(self) -> None:
+        self.current_lesson_queries: list[tuple[str, str, int]] = []
+
     async def search_current_lesson(
         self,
-        _query: str,
-        _lesson_topic: str,
-        _grade_level: int,
+        query: str,
+        lesson_topic: str,
+        grade_level: int,
     ) -> tuple[list[AIRetrievedSource], bool]:
+        self.current_lesson_queries.append((query, lesson_topic, grade_level))
         return [
             AIRetrievedSource(
                 source_id="maths-source-1",
@@ -111,6 +153,50 @@ class RelevantLessonIndex(EmptyLessonIndex):
                 content="To add unlike fractions, first find a common denominator.",
             )
         ], True
+
+
+class GradeScopedLessonIndex(EmptyLessonIndex):
+    async def search(
+        self, _query: str, _grade_level: int
+    ) -> list[AIRetrievedSource]:
+        return [
+            AIRetrievedSource(
+                source_id="maths-source-1",
+                document_id="maths-pdf-1",
+                document_title="Grade 5 Mathematics",
+                page_number=40,
+                grade_level=5,
+                lesson_title="Adding fractions",
+                content="To add unlike fractions, first find a common denominator.",
+            )
+        ]
+
+
+class InteractionStateProvider(CountingProvider):
+    def __init__(self, interaction_state: str) -> None:
+        super().__init__()
+        self.interaction_state = interaction_state
+
+    async def generate(self, request: AIChatRunRequest) -> ProviderResult:
+        self.calls += 1
+        self.requests.append(request)
+        return ProviderResult(
+            output=ModelOutput(
+                text=(
+                    "A common denominator lets us compare the fractions. "
+                    "Did that answer your question? Would you like to continue "
+                    "our lesson?"
+                ),
+                topic="Fractions",
+                phase="checking_understanding",
+                understanding="unclear",
+                next_action="clarify",
+                interaction_state=self.interaction_state,
+            ),
+            input_tokens=20,
+            output_tokens=30,
+            estimated_cost=0.001,
+        )
 
 
 def _request(operation: str = "lesson_start") -> dict[str, object]:
@@ -154,6 +240,7 @@ def _request(operation: str = "lesson_start") -> dict[str, object]:
             "phase": "checking_understanding",
             "understanding": "not_assessed",
             "next_action": "ask_question",
+            "interaction_state": "lesson",
         }
     return request
 
@@ -205,6 +292,7 @@ def test_lesson_start_matches_backend_json_contract() -> None:
         "understanding": "not_assessed",
         "next_action": "ask_question",
     }
+    assert body["mcqs"] == []
     assert provider.calls == 1
 
 
@@ -223,9 +311,11 @@ def test_lesson_turn_uses_saved_lesson_state_contract() -> None:
     assert response.json()["lesson_progress"]["topic"] == "Fractions"
 
 
-def test_off_topic_turn_returns_static_response_without_calling_provider() -> None:
+def test_unmatched_turn_still_reaches_provider_for_interruption_handling() -> None:
     payload = _request("lesson_turn")
-    client, provider = _client()
+    payload["messages"][-1]["content"] = "Can you explain decimals?"
+    provider = InteractionStateProvider("awaiting_resume")
+    client, provider = _client(provider)
 
     with client:
         first = client.post(
@@ -242,14 +332,10 @@ def test_off_topic_turn_returns_static_response_without_calling_provider() -> No
     assert first.status_code == 200
     assert retry.json() == first.json()
     body = first.json()
-    assert body["content"]["text"] == (
-        "Sorry, I can't help with that question. I'm your Mathematics teacher "
-        "for grade 5. Please ask me something related to the current lesson."
-    )
-    assert body["model"]["logical_route"] == "off_topic_fallback"
+    assert body["interaction_state"] == "awaiting_resume"
     assert body["lesson_progress"]["topic"] == "Fractions"
-    assert body["usage"]["input_tokens"] == body["usage"]["output_tokens"] == 0
-    assert provider.calls == 0
+    assert provider.requests[0].retrieved_context == []
+    assert provider.calls == 1
 
 
 def test_current_lesson_question_reaches_provider() -> None:
@@ -266,6 +352,141 @@ def test_current_lesson_question_reaches_provider() -> None:
     assert response.status_code == 200
     assert provider.calls == 1
     assert provider.requests[0].retrieved_context[0].source_id == "maths-source-1"
+
+
+def test_separate_math_question_is_answered_without_advancing_lesson() -> None:
+    payload = _request("lesson_turn")
+    payload["messages"][-1]["content"] = "Can you explain decimals?"
+    provider = InteractionStateProvider("awaiting_resume")
+    client, provider = _client(
+        provider=provider,
+        lesson_index=GradeScopedLessonIndex(),
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["interaction_state"] == "awaiting_resume"
+    assert body["lesson_progress"]["topic"] == "Fractions"
+    assert body["mcqs"] == []
+    assert provider.calls == 1
+
+
+def test_resume_confirmation_turn_gets_lesson_context() -> None:
+    payload = _request("lesson_turn")
+    payload["messages"][-1]["content"] = "Yes, please continue."
+    payload["lesson_state"]["interaction_state"] = "awaiting_resume"
+    provider = InteractionStateProvider("lesson")
+    client, provider = _client(
+        provider=provider,
+        lesson_index=GradeScopedLessonIndex(),
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["interaction_state"] == "lesson"
+    assert provider.requests[0].lesson_state["interaction_state"] == "awaiting_resume"
+    assert provider.requests[0].retrieved_context[0].source_id == "maths-source-1"
+
+
+def test_end_lesson_request_retrieves_current_lesson_not_command_text() -> None:
+    payload = _request("lesson_turn")
+    payload["messages"][-1]["content"] = "end lesson"
+    payload["lesson_state"]["end_lesson_requested"] = True
+    lesson_index = RelevantLessonIndex()
+    client, provider = _client(lesson_index=lesson_index)
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert lesson_index.current_lesson_queries == [("Fractions", "Fractions", 5)]
+    assert provider.requests[0].lesson_state["end_lesson_requested"] is True
+    assert provider.requests[0].retrieved_context[0].source_id == "maths-source-1"
+
+
+@pytest.mark.parametrize(
+    ("interaction_state", "expected_instruction"),
+    [
+        ("lesson", "answer it briefly without advancing the saved lesson"),
+        ("awaiting_resume", "clearly agrees to resume"),
+    ],
+)
+def test_system_prompt_guides_pause_and_resume(
+    interaction_state: str,
+    expected_instruction: str,
+) -> None:
+    payload = AIChatRunRequest.model_validate(_request("lesson_turn")).model_copy(
+        update={
+            "lesson_state": {
+                "topic": "Fractions",
+                "interaction_state": interaction_state,
+            }
+        }
+    )
+
+    prompt = _system_prompt(payload)
+
+    assert expected_instruction in prompt
+    assert "Did that answer your question? Would you like to continue our lesson?" in prompt
+
+
+def test_system_prompt_ends_lesson_from_discussed_concepts_on_request() -> None:
+    payload = AIChatRunRequest.model_validate(_request("lesson_turn")).model_copy(
+        update={
+            "lesson_state": {
+                "topic": "Fractions",
+                "interaction_state": "awaiting_resume",
+                "end_lesson_requested": True,
+            }
+        }
+    )
+
+    prompt = _system_prompt(payload)
+
+    assert "End the current lesson now and generate its final quiz." in prompt
+    assert "concepts that were actually taught or discussed" in prompt
+    assert "supplied PDF passages" in prompt
+    assert "interaction_state to lesson" in prompt
+
+
+@pytest.mark.parametrize("question_count", [4, 5])
+def test_completed_lesson_returns_only_grounded_mcqs(question_count: int) -> None:
+    payload = _request("lesson_turn")
+    client, _ = _client(
+        provider=CompletedLessonProvider(question_count),
+        lesson_index=RelevantLessonIndex(),
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    mcqs = response.json()["mcqs"]
+    assert len(mcqs) == question_count
+    assert all(len(mcq["options"]) == 4 for mcq in mcqs)
+    assert all(mcq["citation_ids"] == ["maths-source-1"] for mcq in mcqs)
+    assert all("correct_option_id" in mcq for mcq in mcqs)
 
 
 def test_live_chat_retrieves_pdf_context_for_the_student_grade() -> None:

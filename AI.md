@@ -2971,10 +2971,18 @@ For later turns:
 
 1. Student sends a message.
 2. Backend validates ownership and idempotency.
-3. Backend retrieves approved PDF chunks for subject, grade, topic, and query.
-4. AI service generates a lesson or answer using the retrieved chunks.
-5. Backend stores the teacher message and optional MCQ.
-6. Frontend renders the answer and MCQ.
+3. If the student asks a separate Mathematics question, the AI answers from
+   grade-scoped PDF material, asks whether the answer helped and whether to
+   resume, and returns `interaction_state=awaiting_resume`.
+4. The backend persists the interaction state without advancing lesson progress.
+5. After a clear resume confirmation, the AI continues from the saved lesson
+   context and returns `interaction_state=lesson`.
+6. Only a completed PDF-backed lesson returns MCQs; the backend stores and scores
+   them.
+7. When the backend marks `end_lesson_requested` after lesson position 5, end
+   the lesson and generate four or five MCQs. Select concepts taught in the
+   conversation and ground the questions and answers in the current lesson's
+   supplied PDF passages.
 
 ### 29.4 PDF source and grading
 
