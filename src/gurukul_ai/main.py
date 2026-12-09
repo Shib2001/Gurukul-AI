@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -31,6 +32,8 @@ from gurukul_ai.schemas import (
     AIErrorResponse,
     AIRetrievedSource,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _error_response(
@@ -171,15 +174,26 @@ def create_app(
         )
 
     async def authenticate_backend(
+        request: Request,
         authorization: str | None = Header(default=None),
     ) -> None:
         expected = service_settings.AI_SERVICE_AUTH_KEY.get_secret_value()
         if not expected or expected.casefold().startswith("replace"):
+            logger.error(
+                "AI backend authentication is not configured "
+                "(request_id=%s)",
+                request.headers.get("X-Request-ID", "unknown")[:80],
+            )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="AI service authentication is not configured",
             )
         if not authorization or not authorization.startswith("Bearer "):
+            logger.warning(
+                "AI request rejected because the backend authorization header "
+                "is missing or malformed (request_id=%s)",
+                request.headers.get("X-Request-ID", "unknown")[:80],
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Backend service authentication is required",
@@ -187,6 +201,11 @@ def create_app(
             )
         supplied = authorization.removeprefix("Bearer ")
         if not hmac.compare_digest(supplied, expected):
+            logger.warning(
+                "AI request rejected because backend and AI service keys do not "
+                "match (request_id=%s)",
+                request.headers.get("X-Request-ID", "unknown")[:80],
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Backend service authentication failed",
@@ -252,10 +271,33 @@ def create_app(
             end_lesson_requested = (payload.lesson_state or {}).get(
                 "end_lesson_requested", False
             )
+            practice_quiz_requested = (payload.lesson_state or {}).get(
+                "practice_quiz_requested", False
+            )
+            practice_question_count = (payload.lesson_state or {}).get(
+                "practice_question_count", 5
+            )
+            if practice_quiz_requested and (
+                isinstance(practice_question_count, bool)
+                or not isinstance(practice_question_count, int)
+                or not 1 <= practice_question_count <= 10
+            ):
+                raise ProviderFailure(
+                    "AI_INVALID_REQUEST",
+                    "Choose a question count from 1 to 10.",
+                    False,
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                )
             grade_level = int(payload.student_context.grade_level)
             lesson_index: MathsPdfIndex = request.app.state.lesson_index
             if latest_student_message:
-                if end_lesson_requested:
+                if practice_quiz_requested:
+                    sources = await lesson_index.search(
+                        lesson_topic,
+                        grade_level,
+                        top_k=8,
+                    )
+                elif end_lesson_requested:
                     sources, _ = await lesson_index.search_current_lesson(
                         lesson_topic,
                         lesson_topic,
@@ -338,6 +380,14 @@ def create_app(
                 AIRetrievedSource.model_validate(source.model_dump())
                 for source in sources
             ]
+            if practice_quiz_requested and not retrieved_context:
+                raise ProviderFailure(
+                    "AI_INVALID_REQUEST",
+                    "No approved lesson material is available for this "
+                    "subject and grade.",
+                    False,
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                )
             grounded_request = payload.model_copy(
                 update={"retrieved_context": retrieved_context}
             )
@@ -345,10 +395,38 @@ def create_app(
                 grounded_request,
                 request.app.state.provider,
             )
+            if practice_quiz_requested and (
+                len(provider_result.output.mcqs) != practice_question_count
+                or any(
+                    not question.hint.strip()
+                    for question in provider_result.output.mcqs
+                )
+            ):
+                raise ProviderFailure(
+                    "AI_INTERNAL_ERROR",
+                    "The AI provider returned a practice question without a hint.",
+                    False,
+                    status.HTTP_502_BAD_GATEWAY,
+                )
             data = to_run_response(grounded_request, provider_result)
             try:
                 return AIChatRunResponse.model_validate(data)
             except ValidationError as error:
+                issues = [
+                    f"{'.'.join(str(part) for part in issue['loc']) or '<root>'}:"
+                    f"{issue['type']}"
+                    for issue in error.errors(include_input=False)
+                ]
+                logger.error(
+                    "AI lesson response failed contract validation "
+                    "(request_id=%s, operation=%s, practice_quiz_requested=%s, "
+                    "end_lesson_requested=%s, diagnostic=%s)",
+                    payload.request_id,
+                    payload.operation,
+                    practice_quiz_requested,
+                    end_lesson_requested,
+                    ", ".join(issues),
+                )
                 raise ProviderFailure(
                     "AI_INTERNAL_ERROR",
                     "The AI service could not validate the lesson result.",
@@ -366,6 +444,20 @@ def create_app(
                 service_settings.APP_ENV,
             )
         except ProviderFailure as error:
+            logger.error(
+                "AI lesson request failed "
+                "(request_id=%s, operation=%s, practice_quiz_requested=%s, "
+                "end_lesson_requested=%s, code=%s, status_code=%s, "
+                "retryable=%s, message=%s)",
+                payload.request_id,
+                payload.operation,
+                bool((payload.lesson_state or {}).get("practice_quiz_requested")),
+                bool((payload.lesson_state or {}).get("end_lesson_requested")),
+                error.code,
+                error.status_code,
+                error.retryable,
+                error.message,
+            )
             return _error_response(
                 payload.request_id,
                 error.code,
@@ -373,7 +465,17 @@ def create_app(
                 error.retryable,
                 error.status_code,
             )
-        except (OSError, RedisError):
+        except (OSError, RedisError) as error:
+            logger.error(
+                "AI idempotency store failed "
+                "(request_id=%s, operation=%s, practice_quiz_requested=%s, "
+                "end_lesson_requested=%s, error_type=%s)",
+                payload.request_id,
+                payload.operation,
+                bool((payload.lesson_state or {}).get("practice_quiz_requested")),
+                bool((payload.lesson_state or {}).get("end_lesson_requested")),
+                type(error).__name__,
+            )
             return _error_response(
                 payload.request_id,
                 "AI_PROVIDER_UNAVAILABLE",

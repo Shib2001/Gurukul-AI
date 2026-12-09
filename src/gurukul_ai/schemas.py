@@ -138,6 +138,7 @@ class AIQuizQuestion(BaseModel):
     question: str = Field(min_length=1, max_length=800)
     options: list[AIQuizOption] = Field(min_length=4, max_length=4)
     correct_option_id: str = Field(min_length=1, max_length=10)
+    hint: str = Field(default="", max_length=500)
     explanation: str = Field(min_length=1, max_length=1000)
     citation_ids: list[str] = Field(min_length=1, max_length=4)
 
@@ -166,15 +167,15 @@ class AIChatRunResponse(BaseModel):
     model: AIModelInfo
     lesson_progress: LessonProgress
     interaction_state: Literal["lesson", "awaiting_resume"] = "lesson"
-    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=5)
+    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=10)
     policy_versions: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_terminal_result(self) -> Self:
         if self.status == "blocked" and self.safety.status != "blocked":
             raise ValueError("Blocked AI runs must include a blocked safety result")
-        if self.lesson_progress.phase == "completed" and not 4 <= len(self.mcqs) <= 5:
-            raise ValueError("Completed lessons must include four or five MCQs")
+        if self.lesson_progress.phase == "completed" and not 1 <= len(self.mcqs) <= 10:
+            raise ValueError("Completed quizzes must include one to ten MCQs")
         if self.lesson_progress.phase != "completed" and self.mcqs:
             raise ValueError("MCQs may only be included when a lesson is completed")
         if (
@@ -218,12 +219,12 @@ class ModelOutput(BaseModel):
     safety_status: Literal["allowed", "blocked"] = "allowed"
     safety_flags: list[str] = Field(default_factory=list)
     citation_ids: list[str] = Field(default_factory=list, max_length=8)
-    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=5)
+    mcqs: list[AIQuizQuestion] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
     def validate_mcqs_for_lesson_phase(self) -> Self:
-        if self.phase == "completed" and not 4 <= len(self.mcqs) <= 5:
-            raise ValueError("Completed lessons must include four or five MCQs")
+        if self.phase == "completed" and not 1 <= len(self.mcqs) <= 10:
+            raise ValueError("Completed quizzes must include one to ten MCQs")
         if self.phase != "completed" and self.mcqs:
             raise ValueError("MCQs may only be generated for a completed lesson")
         if self.interaction_state == "awaiting_resume" and self.phase == "completed":

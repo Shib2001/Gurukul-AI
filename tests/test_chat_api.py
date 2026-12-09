@@ -70,8 +70,9 @@ class CompletedLessonProvider(CountingProvider):
         super().__init__()
         self.question_count = question_count
 
-    async def generate(self, _request: AIChatRunRequest) -> ProviderResult:
+    async def generate(self, request: AIChatRunRequest) -> ProviderResult:
         self.calls += 1
+        self.requests.append(request)
         return ProviderResult(
             output=ModelOutput(
                 text="You have completed this lesson.",
@@ -89,6 +90,7 @@ class CompletedLessonProvider(CountingProvider):
                             {"id": "D", "text": "Incorrect"},
                         ],
                         "correct_option_id": "A",
+                        "hint": "Look for the shared unit.",
                         "explanation": "This follows from the lesson passage.",
                         "citation_ids": ["maths-source-1"],
                     }
@@ -117,9 +119,14 @@ class DeterministicEmbeddings(Embeddings):
 
 class EmptyLessonIndex:
     async def search(
-        self, _query: str, _grade_level: int
+        self,
+        _query: str,
+        _grade_level: int,
+        *,
+        lesson_topic: str | None = None,
+        top_k: int = 4,
     ) -> list[AIRetrievedSource]:
-        del _query, _grade_level
+        del _query, _grade_level, lesson_topic, top_k
         return []
 
     async def search_current_lesson(
@@ -159,6 +166,33 @@ class GradeScopedLessonIndex(EmptyLessonIndex):
     async def search(
         self, _query: str, _grade_level: int
     ) -> list[AIRetrievedSource]:
+        return [
+            AIRetrievedSource(
+                source_id="maths-source-1",
+                document_id="maths-pdf-1",
+                document_title="Grade 5 Mathematics",
+                page_number=40,
+                grade_level=5,
+                lesson_title="Adding fractions",
+                content="To add unlike fractions, first find a common denominator.",
+            )
+        ]
+
+
+class PracticeLessonIndex(EmptyLessonIndex):
+    def __init__(self) -> None:
+        self.search_arguments: list[tuple[str, int, int]] = []
+
+    async def search(
+        self,
+        query: str,
+        grade_level: int,
+        *,
+        lesson_topic: str | None = None,
+        top_k: int = 4,
+    ) -> list[AIRetrievedSource]:
+        del lesson_topic
+        self.search_arguments.append((query, grade_level, top_k))
         return [
             AIRetrievedSource(
                 source_id="maths-source-1",
@@ -489,6 +523,103 @@ def test_completed_lesson_returns_only_grounded_mcqs(question_count: int) -> Non
     assert all("correct_option_id" in mcq for mcq in mcqs)
 
 
+def test_independent_practice_quiz_retrieves_for_grade_and_returns_mcq_citations() -> None:
+    payload = _request("lesson_turn")
+    payload["lesson_state"] = {
+        "topic": "Grade 5 Mathematics curriculum topics and worked examples",
+        "practice_quiz_requested": True,
+        "practice_question_count": 4,
+    }
+    lesson_index = PracticeLessonIndex()
+    client, provider = _client(
+        provider=CompletedLessonProvider(4),
+        lesson_index=lesson_index,
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert lesson_index.search_arguments == [
+        ("Grade 5 Mathematics curriculum topics and worked examples", 5, 8)
+    ]
+    assert provider.requests[0].retrieved_context[0].source_id == "maths-source-1"
+    assert len(response.json()["mcqs"]) == 4
+    assert response.json()["citations"][0]["source_id"] == "maths-source-1"
+    assert response.json()["mcqs"][0]["hint"]
+
+
+def test_independent_practice_quiz_supports_ten_questions() -> None:
+    payload = _request("lesson_turn")
+    payload["lesson_state"] = {
+        "topic": "Grade 5 Mathematics curriculum topics and worked examples",
+        "practice_quiz_requested": True,
+        "practice_question_count": 10,
+    }
+    client, provider = _client(
+        provider=CompletedLessonProvider(10),
+        lesson_index=PracticeLessonIndex(),
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert len(response.json()["mcqs"]) == 10
+    assert len(provider.requests[0].retrieved_context) > 0
+
+
+def test_independent_practice_requires_retrieved_material() -> None:
+    payload = _request("lesson_turn")
+    payload["lesson_state"] = {
+        "topic": "Grade 5 Mathematics curriculum topics",
+        "practice_quiz_requested": True,
+        "practice_question_count": 4,
+    }
+    client, provider = _client()
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 422
+    assert provider.calls == 0
+
+
+def test_independent_practice_rejects_question_count_above_ten() -> None:
+    payload = _request("lesson_turn")
+    payload["lesson_state"] = {
+        "topic": "Grade 5 Mathematics curriculum topics",
+        "practice_quiz_requested": True,
+        "practice_question_count": 11,
+    }
+    client, provider = _client(lesson_index=PracticeLessonIndex())
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == (
+        "Choose a question count from 1 to 10."
+    )
+    assert provider.calls == 0
+
+
 def test_live_chat_retrieves_pdf_context_for_the_student_grade() -> None:
     provider = CountingProvider()
     vector_client = QdrantClient(":memory:")
@@ -566,13 +697,15 @@ def test_idempotency_key_cannot_be_reused_for_different_request() -> None:
     assert provider.calls == 1
 
 
-def test_backend_authentication_is_required() -> None:
+def test_backend_authentication_is_required(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     payload = _request()
     client, _ = _client()
     headers = _headers(payload)
     headers["Authorization"] = "Bearer wrong-secret"
 
-    with client:
+    with caplog.at_level(logging.WARNING, logger="gurukul_ai.main"), client:
         response = client.post(
             "/internal/v1/chat/runs",
             json=payload,
@@ -580,6 +713,8 @@ def test_backend_authentication_is_required() -> None:
         )
 
     assert response.status_code == 401
+    assert "backend and AI service keys do not match" in caplog.text
+    assert payload["request_id"] in caplog.text
 
 
 def test_openrouter_provider_uses_code_selected_model_without_model_env() -> None:
@@ -606,6 +741,7 @@ def test_openrouter_provider_uses_code_selected_model_without_model_env() -> Non
         observed["authorization"] = request.headers["Authorization"]
         observed["messages"] = body["messages"]
         observed["provider"] = body["provider"]
+        observed["response_format"] = body["response_format"]
         return httpx.Response(
             200,
             json={
@@ -654,6 +790,28 @@ def test_openrouter_provider_uses_code_selected_model_without_model_env() -> Non
 
     assert observed["model"] == OPENROUTER_MODEL
     assert observed["provider"] == {"require_parameters": True}
+    response_format = observed["response_format"]
+    assert isinstance(response_format, dict)
+    assert response_format["type"] == "json_schema"
+    json_schema = response_format["json_schema"]
+    assert isinstance(json_schema, dict)
+    assert json_schema["strict"] is True
+    schema = json_schema["schema"]
+    assert isinstance(schema, dict)
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    assert properties["phase"]["enum"] == [
+        "teaching",
+        "checking_understanding",
+        "completed",
+    ]
+    assert properties["next_action"]["enum"] == [
+        "ask_question",
+        "continue",
+        "reteach",
+        "clarify",
+        "complete",
+    ]
     assert observed["authorization"] == "Bearer test-key"
     assert result.input_tokens == 25
     assert result.output_tokens == 18
@@ -671,29 +829,47 @@ def test_openrouter_provider_uses_code_selected_model_without_model_env() -> Non
     ]
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid_value", "valid_values"),
+    [
+        (
+            "phase",
+            "interruption",
+            ("teaching", "checking_understanding", "completed"),
+        ),
+        (
+            "next_action",
+            "pause",
+            ("ask_question", "continue", "reteach", "clarify", "complete"),
+        ),
+    ],
+)
 def test_openrouter_invalid_response_logs_safe_field_diagnostic(
     caplog: pytest.LogCaptureFixture,
+    field: str,
+    invalid_value: str,
+    valid_values: tuple[str, ...],
 ) -> None:
     payload = AIChatRunRequest.model_validate(_request())
-    generated_content = json.dumps(
-        {
-            "text": "Private generated content",
-            "topic": "Fractions",
-            "phase": "checking_understanding",
-            "understanding": "not_assessed",
-            "next_action": "ask_question",
-            "safety_status": "allowed",
-            "safety_flags": [],
-            "citation_ids": [],
-        }
-    )
+    output = {
+        "text": "Private generated content",
+        "topic": "Fractions",
+        "phase": "checking_understanding",
+        "understanding": "not_assessed",
+        "next_action": "ask_question",
+        "safety_status": "allowed",
+        "safety_flags": [],
+        "citation_ids": [],
+    }
+    output[field] = invalid_value
+    generated_content = json.dumps(output)
 
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
                 "choices": [{"message": {"content": generated_content}}],
-                "usage": {"completion_tokens": 18},
+                "usage": {"prompt_tokens": 25, "completion_tokens": 18},
             },
             request=request,
         )
@@ -713,11 +889,13 @@ def test_openrouter_invalid_response_logs_safe_field_diagnostic(
             return await provider.generate(payload)
 
     with (
-        caplog.at_level(logging.WARNING, logger="gurukul_ai.providers"),
+        caplog.at_level(logging.ERROR, logger="gurukul_ai.providers"),
         pytest.raises(ProviderFailure),
     ):
         asyncio.run(run_provider())
 
-    assert "missing required response field 'prompt_tokens'" in caplog.text
+    assert f"{field} (literal_error:" in caplog.text
+    assert f"received {field}='{invalid_value}'" in caplog.text
+    assert all(value in caplog.text for value in valid_values)
     assert "Private generated content" not in caplog.text
     assert "test-key" not in caplog.text

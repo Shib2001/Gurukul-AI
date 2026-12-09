@@ -1,7 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 import httpx
@@ -13,8 +13,29 @@ from gurukul_ai.schemas import AIChatRunRequest, ModelOutput
 OPENROUTER_MODEL = "openai/gpt-4o-mini"
 logger = logging.getLogger(__name__)
 
+_STRICT_SCHEMA_KEYS = {
+    "$defs",
+    "$ref",
+    "additionalProperties",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "type",
+}
+_ENUM_OUTPUT_FIELDS = {
+    "interaction_state",
+    "next_action",
+    "phase",
+    "safety_status",
+    "understanding",
+}
 
-def _provider_response_diagnostic(error: Exception) -> str:
+
+def _provider_response_diagnostic(
+    error: Exception,
+    raw_output: object | None = None,
+) -> str:
     if isinstance(error, KeyError):
         return f"missing required response field {error.args[0]!r}"
     if isinstance(error, IndexError):
@@ -25,10 +46,18 @@ def _provider_response_diagnostic(error: Exception) -> str:
             f"(line {error.lineno}, column {error.colno})"
         )
     if isinstance(error, ValidationError):
-        locations = [
-            ".".join(str(part) for part in issue["loc"]) or "<root>"
-            for issue in error.errors(include_input=False)
-        ]
+        locations = []
+        for issue in error.errors(include_input=False):
+            path = ".".join(str(part) for part in issue["loc"]) or "<root>"
+            detail = f"{path} ({issue['type']}: {issue['msg']})"
+            if path in _ENUM_OUTPUT_FIELDS and isinstance(raw_output, dict):
+                value = raw_output.get(path, "<missing>")
+                if isinstance(value, str):
+                    value = repr(value[:80])
+                elif value != "<missing>":
+                    value = f"<{type(value).__name__}>"
+                detail += f"; received {path}={value}"
+            locations.append(detail)
         return "lesson content failed schema validation at " + ", ".join(locations)
     if isinstance(error, TypeError):
         if str(error) == "Provider content must be a JSON string":
@@ -37,6 +66,35 @@ def _provider_response_diagnostic(error: Exception) -> str:
     if isinstance(error, ValueError):
         return "a usage token or cost field is not numeric"
     return "response has an unexpected structure"
+
+
+def _strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _STRICT_SCHEMA_KEYS:
+            continue
+        if key in {"$defs", "properties"} and isinstance(value, dict):
+            result[key] = {
+                name: _strict_json_schema(definition)
+                for name, definition in value.items()
+                if isinstance(definition, dict)
+            }
+            continue
+        if isinstance(value, dict):
+            result[key] = _strict_json_schema(value)
+        elif isinstance(value, list):
+            result[key] = [
+                _strict_json_schema(item) if isinstance(item, dict) else item
+                for item in value
+            ]
+        else:
+            result[key] = value
+
+    properties = schema.get("properties")
+    if schema.get("type") == "object" and isinstance(properties, dict):
+        result["required"] = list(properties)
+        result["additionalProperties"] = False
+    return result
 
 
 class ProviderFailure(Exception):
@@ -118,7 +176,23 @@ def _system_prompt(request: AIChatRunRequest) -> str:
     end_lesson_requested = (request.lesson_state or {}).get(
         "end_lesson_requested", False
     )
-    if request.operation == "lesson_start":
+    practice_quiz_requested = (request.lesson_state or {}).get(
+        "practice_quiz_requested", False
+    )
+    if practice_quiz_requested:
+        question_count = (request.lesson_state or {}).get(
+            "practice_question_count", 5
+        )
+        lesson_guidance = (
+            "The student requested an independent practice quiz. Create a fresh "
+            "quiz from the supplied grade-matched Mathematics PDF passages. Do "
+            "not depend on the chat history or a classroom lesson position; the "
+            f"quiz is for independent practice. Generate exactly {question_count} "
+            "questions "
+            "and set phase to completed, next_action to complete, and "
+            "interaction_state to lesson."
+        )
+    elif request.operation == "lesson_start":
         lesson_guidance = (
             "Begin a lesson: warmly introduce one manageable Maths concept, "
             "explain it in short paragraphs or bullet points, and ask one simple "
@@ -186,15 +260,20 @@ def _system_prompt(request: AIChatRunRequest) -> str:
         "completed; understanding must be not_assessed, correct, partial, "
         "incorrect, or unclear; next_action must be ask_question, continue, "
         "reteach, clarify, or complete; safety_status must be allowed or blocked. "
-        "If and only if phase is completed, return 4 or 5 MCQs in mcqs. Each MCQ "
+        "If phase is completed for an independent practice quiz, return exactly "
+        "practice_question_count MCQs; for a completed classroom lesson, return "
+        "4 or 5 MCQs. Each MCQ "
         "must have question, exactly four options with unique id and text, "
-        "correct_option_id, explanation, and citation_ids. Base every question, "
+        "correct_option_id, a non-answer-revealing hint, explanation, and "
+        "citation_ids. Base every question, "
         "option, correct answer, and explanation on concepts actually taught in "
-        "the conversation and facts supported by the supplied passages for the "
+        "the conversation or, for independent practice, concepts in the supplied "
+        "passages; facts must be supported by supplied passages for the "
         "current lesson. Do not test untaught concepts. Each MCQ citation_ids "
         "must contain one or more "
         "source IDs from those passages. For every other phase, mcqs must be []. "
-        "Do not mark a lesson completed just to produce a quiz. When "
+        "Do not mark a lesson completed just to produce a quiz, except when "
+        "practice_quiz_requested is true. When "
         "interaction_state is awaiting_resume and end_lesson_requested is not "
         "true, phase must not be completed and mcqs must be []."
     )
@@ -265,7 +344,16 @@ class OpenRouterLessonProvider:
                     "messages": messages,
                     "max_tokens": request.limits.max_output_tokens,
                     "temperature": 0.3,
-                    "response_format": {"type": "json_object"},
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "gurukul_lesson_output",
+                            "strict": True,
+                            "schema": _strict_json_schema(
+                                ModelOutput.model_json_schema()
+                            ),
+                        },
+                    },
                     "provider": {"require_parameters": True},
                 },
                 timeout=httpx.Timeout(
@@ -304,24 +392,47 @@ class OpenRouterLessonProvider:
                 503,
             )
 
+        parsed_output: object | None = None
         try:
             body = response.json()
             message_content = body["choices"][0]["message"]["content"]
             if not isinstance(message_content, str):
                 raise TypeError("Provider content must be a JSON string")
-            model_output = ModelOutput.model_validate(json.loads(message_content))
+            parsed_output = json.loads(message_content)
+            model_output = ModelOutput.model_validate(parsed_output)
+            if model_output.phase == "completed":
+                practice_quiz_requested = (request.lesson_state or {}).get(
+                    "practice_quiz_requested", False
+                )
+                if practice_quiz_requested:
+                    question_count = (request.lesson_state or {}).get(
+                        "practice_question_count", 5
+                    )
+                    if (
+                        isinstance(question_count, bool)
+                        or not isinstance(question_count, int)
+                        or not 1 <= question_count <= 10
+                        or len(model_output.mcqs) != question_count
+                    ):
+                        raise ValueError(
+                            "Independent quiz question count does not match request"
+                        )
+                elif not 4 <= len(model_output.mcqs) <= 5:
+                    raise ValueError(
+                        "Completed classroom lessons must include four or five MCQs"
+                    )
             usage = body.get("usage", {})
             input_tokens = int(usage["prompt_tokens"])
             output_tokens = int(usage["completion_tokens"])
             cost_value = usage.get("cost")
             estimated_cost = float(cost_value) if cost_value is not None else None
         except (KeyError, IndexError, TypeError, ValueError) as error:
-            logger.warning(
+            logger.error(
                 "OpenRouter response parsing failed "
                 "(request_id=%s, model=%s): %s",
                 request.request_id,
                 self._settings.OPENROUTER_MODEL,
-                _provider_response_diagnostic(error),
+                _provider_response_diagnostic(error, parsed_output),
             )
             raise ProviderFailure(
                 "AI_INTERNAL_ERROR",
@@ -361,6 +472,12 @@ def to_run_response(
             False,
             502,
         )
+    citation_ids = dict.fromkeys(
+        [
+            *output.citation_ids,
+            *(source_id for mcq in output.mcqs for source_id in mcq.citation_ids),
+        ]
+    )
     citations = [
         {
             "source_id": source_id,
@@ -369,7 +486,7 @@ def to_run_response(
             "page_number": sources_by_id[source_id].page_number,
             "lesson_title": sources_by_id[source_id].lesson_title,
         }
-        for source_id in output.citation_ids
+        for source_id in citation_ids
     ]
     return {
         "contract_version": request.contract_version,

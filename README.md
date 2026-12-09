@@ -46,9 +46,10 @@ Qdrant collection. Later starts reuse the index unless the PDF or embedding
 model changes. Search is filtered to the student's grade, and citations refer
 to the source lesson and PDF page.
 
-For lesson turns, the student's message must match the active lesson's
-grade-scoped PDF content. Unrelated questions receive a fixed scope reminder
-without calling the chat model, and do not advance the lesson position.
+For lesson turns, retrieval uses the student's grade and the active lesson.
+OpenRouter chat responses are requested in strict JSON Schema format, including
+the allowed lesson phase and next-action values, and are validated again by the
+AI service before being returned.
 When the model marks the active lesson complete, the AI response includes
 four or five multiple-choice questions grounded in that lesson's retrieved
 passages. Their source IDs are validated before the response is sent to the
