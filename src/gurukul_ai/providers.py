@@ -125,6 +125,128 @@ class LessonProvider(Protocol):
     async def generate(self, request: AIChatRunRequest) -> ProviderResult: ...
 
 
+class SpeechProvider(Protocol):
+    async def generate(self, text: str, request_id: str) -> bytes: ...
+
+
+class OpenRouterSpeechProvider:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        settings: Settings,
+    ) -> None:
+        self._client = client
+        self._settings = settings
+
+    async def generate(self, text: str, request_id: str) -> bytes:
+        api_key = (
+            self._settings.OPENROUTER_TTS_API_KEY.get_secret_value()
+            or self._settings.OPENROUTER_API_KEY.get_secret_value()
+        )
+        timeout = httpx.Timeout(60, connect=5, write=5, pool=5)
+        try:
+            async with self._client.stream(
+                "POST",
+                f"{self._settings.OPENROUTER_BASE_URL.rstrip('/')}/audio/speech",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self._settings.OPENROUTER_TTS_MODEL,
+                    "input": (
+                        "Speak as an older male mathematics teacher, with a warm, "
+                        "calm, clear voice and gentle, unhurried pacing. Read this "
+                        f"response naturally: {text}"
+                    ),
+                    "speed": 0.9,
+                    "response_format": "mp3",
+                },
+                timeout=timeout,
+            ) as response:
+                if response.is_error:
+                    logger.warning(
+                        "OpenRouter speech request failed "
+                        "(request_id=%s, model=%s, status=%s)",
+                        request_id,
+                        self._settings.OPENROUTER_TTS_MODEL,
+                        response.status_code,
+                    )
+                    if response.status_code == 402:
+                        raise ProviderFailure(
+                            "AI_PROVIDER_UNAVAILABLE",
+                            (
+                                "Speech generation is unavailable because the "
+                                "OpenRouter account needs credits or a higher "
+                                "spending limit."
+                            ),
+                            False,
+                            503,
+                        )
+                    raise ProviderFailure(
+                        "AI_PROVIDER_UNAVAILABLE",
+                        "Speech generation is temporarily unavailable.",
+                        response.status_code == 429 or response.status_code >= 500,
+                        503,
+                    )
+
+                content_type = response.headers.get("content-type", "").split(";")[0]
+                if content_type not in {
+                    "audio/mpeg",
+                    "audio/mp3",
+                    "application/octet-stream",
+                }:
+                    logger.error(
+                        "OpenRouter returned an unsupported speech content type "
+                        "(request_id=%s, content_type=%s)",
+                        request_id,
+                        content_type or "missing",
+                    )
+                    raise ProviderFailure(
+                        "AI_INTERNAL_ERROR",
+                        "Speech generation returned an invalid audio response.",
+                        False,
+                        502,
+                    )
+
+                audio_chunks: list[bytes] = []
+                audio_size = 0
+                async for chunk in response.aiter_bytes():
+                    audio_size += len(chunk)
+                    if audio_size > 20 * 1024 * 1024:
+                        raise ProviderFailure(
+                            "AI_INTERNAL_ERROR",
+                            "The generated audio exceeds the supported size.",
+                            False,
+                            502,
+                        )
+                    audio_chunks.append(chunk)
+
+        except httpx.TimeoutException as error:
+            raise ProviderFailure(
+                "AI_PROVIDER_TIMEOUT",
+                "Speech generation timed out.",
+                True,
+                504,
+            ) from error
+        except httpx.RequestError as error:
+            raise ProviderFailure(
+                "AI_PROVIDER_UNAVAILABLE",
+                "Speech generation is temporarily unavailable.",
+                True,
+                503,
+            ) from error
+
+        if not audio_size:
+            raise ProviderFailure(
+                "AI_INTERNAL_ERROR",
+                "Speech generation returned empty audio.",
+                False,
+                502,
+            )
+        return b"".join(audio_chunks)
+
+
 class FakeLessonProvider:
     async def generate(self, request: AIChatRunRequest) -> ProviderResult:
         grade = request.student_context.grade_level

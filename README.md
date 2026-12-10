@@ -56,6 +56,22 @@ passages. Their source IDs are validated before the response is sent to the
 backend, which stores the correct answers privately and scores student
 submissions.
 
+For on-demand classroom voice playback, the authenticated backend calls
+`POST /internal/v1/audio/speech` with the saved teacher reply text. Gurukul-AI
+returns MP3 bytes using the configured `OPENROUTER_TTS_MODEL` and
+an older-male-teacher delivery prompt. The default model is
+`fish-audio/s3-pro:free`, OpenRouter's free TTS variant; it is subject to
+OpenRouter's free-request limits and availability. Set `OPEN_ROUTER_VOICE` in
+the AI service's `.env` to use a dedicated OpenRouter key for TTS; if unset,
+TTS uses `OPENROUTER_API_KEY` (or its `OPEN_ROUTER` alias). OpenRouter keys
+remain exclusively in this service. Student speech-to-text is handled by the
+browser and does not use this service endpoint.
+
+If OpenRouter returns HTTP 402, confirm the service is using the free model
+rather than a paid model override. Paid models require credits or an available
+spending limit; the AI service reports this as non-retryable and does not retry
+automatically.
+
 The backend runs in Docker and reaches the AI service through
 `host.docker.internal:8001`; therefore the AI server must listen on
 `0.0.0.0`. The Gurukul-Backend Compose configuration supplies that container

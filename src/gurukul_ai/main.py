@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
 from pydantic import ValidationError
@@ -22,7 +22,9 @@ from gurukul_ai.providers import (
     FakeLessonProvider,
     LessonProvider,
     OpenRouterLessonProvider,
+    OpenRouterSpeechProvider,
     ProviderFailure,
+    SpeechProvider,
     to_run_response,
 )
 from gurukul_ai.retrieval import MathsPdfIndex
@@ -31,6 +33,7 @@ from gurukul_ai.schemas import (
     AIChatRunResponse,
     AIErrorResponse,
     AIRetrievedSource,
+    AISpeechRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,7 @@ def create_app(
     provider: LessonProvider | None = None,
     run_store: RunStore | None = None,
     *,
+    speech_provider: SpeechProvider | None = None,
     embeddings: Embeddings | None = None,
     vector_db_client: QdrantClient | None = None,
     lesson_index: MathsPdfIndex | None = None,
@@ -100,6 +104,15 @@ def create_app(
                     application.state.http_client,
                     service_settings,
                 )
+
+            application.state.speech_provider = (
+                speech_provider
+                if speech_provider is not None
+                else OpenRouterSpeechProvider(
+                    application.state.http_client,
+                    service_settings,
+                )
+            )
 
             if lesson_index is not None:
                 application.state.lesson_index = lesson_index
@@ -231,6 +244,57 @@ def create_app(
                 content={"status": "not_ready", "dependency": "redis"},
             )
         return JSONResponse(content={"status": "ready"})
+
+    @application.post(
+        "/internal/v1/audio/speech",
+        response_class=Response,
+        dependencies=[Depends(authenticate_backend)],
+        responses={
+            200: {
+                "content": {
+                    "audio/mpeg": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                },
+                "description": "Generated speech audio.",
+            }
+        },
+    )
+    async def generate_speech(
+        payload: AISpeechRequest,
+        request: Request,
+        x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+    ) -> Response:
+        request_id = x_request_id or "unknown"
+        try:
+            audio = await request.app.state.speech_provider.generate(
+                payload.text,
+                request_id,
+            )
+        except ProviderFailure as error:
+            logger.error(
+                "AI speech request failed "
+                "(request_id=%s, code=%s, status_code=%s, retryable=%s)",
+                request_id,
+                error.code,
+                error.status_code,
+                error.retryable,
+            )
+            return _error_response(
+                request_id,
+                error.code,
+                error.message,
+                error.retryable,
+                error.status_code,
+            )
+        return Response(
+            content=audio,
+            media_type="audio/mpeg",
+            headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @application.post(
         "/internal/v1/chat/runs",

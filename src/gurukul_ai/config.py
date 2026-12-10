@@ -14,8 +14,16 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         validation_alias=AliasChoices("OPENROUTER_API_KEY", "OPEN_ROUTER"),
     )
+    OPENROUTER_TTS_API_KEY: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "OPEN_ROUTER_VOICE",
+            "OPENROUTER_TTS_API_KEY",
+        ),
+    )
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
     OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+    OPENROUTER_TTS_MODEL: str = "fish-audio/s3-pro:free"
     EMBEDDING_PROVIDER: Literal["openrouter"] = "openrouter"
     OPENROUTER_EMBEDDING_MODEL: str = "openai/text-embedding-3-small"
     MATHS_PDF_PATH: Path = Path("Maths.pdf")

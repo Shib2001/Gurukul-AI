@@ -19,6 +19,7 @@ from gurukul_ai.providers import (
     FakeLessonProvider,
     ModelOutput,
     OpenRouterLessonProvider,
+    OpenRouterSpeechProvider,
     ProviderFailure,
     ProviderResult,
     _system_prompt,
@@ -63,6 +64,15 @@ class CountingProvider:
         self.calls += 1
         self.requests.append(request)
         return await FakeLessonProvider().generate(request)
+
+
+class FakeSpeechProvider:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def generate(self, text: str, request_id: str) -> bytes:
+        self.calls.append((text, request_id))
+        return b"fake-mp3-audio"
 
 
 class CompletedLessonProvider(CountingProvider):
@@ -282,6 +292,7 @@ def _request(operation: str = "lesson_start") -> dict[str, object]:
 def _client(
     provider: CountingProvider | None = None,
     lesson_index: EmptyLessonIndex | None = None,
+    speech_provider: FakeSpeechProvider | None = None,
 ) -> tuple[TestClient, CountingProvider]:
     model_provider = provider or CountingProvider()
     app = create_app(
@@ -291,6 +302,7 @@ def _client(
         ),
         provider=model_provider,
         run_store=MemoryRunStore(),
+        speech_provider=speech_provider,
         lesson_index=lesson_index or EmptyLessonIndex(),
     )
     return TestClient(app), model_provider
@@ -715,6 +727,145 @@ def test_backend_authentication_is_required(
     assert response.status_code == 401
     assert "backend and AI service keys do not match" in caplog.text
     assert payload["request_id"] in caplog.text
+
+
+def test_internal_speech_route_returns_audio_and_requires_service_auth() -> None:
+    speech_provider = FakeSpeechProvider()
+    client, _ = _client(speech_provider=speech_provider)
+
+    with client:
+        rejected = client.post(
+            "/internal/v1/audio/speech",
+            json={"text": "Let’s learn about fractions."},
+        )
+        response = client.post(
+            "/internal/v1/audio/speech",
+            json={"text": "Let’s learn about fractions."},
+            headers={
+                "Authorization": "Bearer test-shared-secret",
+                "X-Request-ID": "speech-request-1",
+            },
+        )
+        audio_schema = client.get("/openapi.json").json()["paths"][
+            "/internal/v1/audio/speech"
+        ]["post"]["responses"]["200"]["content"]["audio/mpeg"]["schema"]
+
+    assert rejected.status_code == 401
+    assert response.status_code == 200
+    assert response.content == b"fake-mp3-audio"
+    assert response.headers["content-type"] == "audio/mpeg"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert audio_schema == {"type": "string", "format": "binary"}
+    assert speech_provider.calls == [
+        ("Let’s learn about fractions.", "speech-request-1")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("voice_api_key", "expected_api_key"),
+    [
+        ("", "test-openrouter-key"),
+        ("test-voice-key", "test-voice-key"),
+    ],
+)
+def test_openrouter_speech_provider_uses_configured_model_and_voice(
+    voice_api_key: str,
+    expected_api_key: str,
+) -> None:
+    observed: dict[str, object] = {}
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        observed["url"] = str(request.url)
+        observed["authorization"] = request.headers["Authorization"]
+        observed["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=b"mp3-audio",
+            headers={"Content-Type": "audio/mpeg"},
+            request=request,
+        )
+
+    async def run() -> bytes:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle_request)
+        ) as http_client:
+            speech_provider = OpenRouterSpeechProvider(
+                http_client,
+                Settings(
+                    OPENROUTER_API_KEY="test-openrouter-key",
+                    OPENROUTER_TTS_API_KEY=voice_api_key,
+                    OPENROUTER_BASE_URL="https://openrouter.test/api/v1",
+                    OPENROUTER_TTS_MODEL="test/tts",
+                ),
+            )
+            return await speech_provider.generate("Hello, learner.", "speech-123")
+
+    assert asyncio.run(run()) == b"mp3-audio"
+    assert observed["url"] == "https://openrouter.test/api/v1/audio/speech"
+    assert observed["authorization"] == f"Bearer {expected_api_key}"
+    assert observed["body"] == {
+        "model": "test/tts",
+        "input": (
+            "Speak as an older male mathematics teacher, with a warm, calm, "
+            "clear voice and gentle, unhurried pacing. Read this response "
+            "naturally: Hello, learner."
+        ),
+        "speed": 0.9,
+        "response_format": "mp3",
+    }
+
+
+def test_openrouter_speech_provider_explains_payment_required_without_retrying() -> None:
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(402, request=request)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle_request)
+        ) as http_client:
+            speech_provider = OpenRouterSpeechProvider(
+                http_client,
+                Settings(
+                    OPENROUTER_API_KEY="test-openrouter-key",
+                    OPENROUTER_BASE_URL="https://openrouter.test/api/v1",
+                ),
+            )
+            await speech_provider.generate("Hello, learner.", "speech-402")
+
+    with pytest.raises(ProviderFailure) as failure:
+        asyncio.run(run())
+
+    assert failure.value.status_code == 503
+    assert failure.value.retryable is False
+    assert "OpenRouter account needs credits or a higher spending limit" in (
+        failure.value.message
+    )
+
+
+def test_openrouter_speech_provider_uses_free_model_by_default() -> None:
+    observed: dict[str, object] = {}
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        observed["model"] = json.loads(request.content)["model"]
+        return httpx.Response(
+            200,
+            content=b"mp3-audio",
+            headers={"Content-Type": "audio/mpeg"},
+            request=request,
+        )
+
+    async def run() -> bytes:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle_request)
+        ) as http_client:
+            speech_provider = OpenRouterSpeechProvider(
+                http_client,
+                Settings(_env_file=None, OPENROUTER_API_KEY="test-openrouter-key"),
+            )
+            return await speech_provider.generate("Hello, learner.", "speech-free")
+
+    assert asyncio.run(run()) == b"mp3-audio"
+    assert observed["model"] == "fish-audio/s3-pro:free"
 
 
 def test_openrouter_provider_uses_code_selected_model_without_model_env() -> None:

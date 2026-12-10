@@ -88,6 +88,12 @@ class AIChatRunRequest(BaseModel):
         return self
 
 
+class AISpeechRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=4000)
+
+
 class LessonProgress(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
