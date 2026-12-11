@@ -148,6 +148,33 @@ class EmptyLessonIndex:
         return [], False
 
 
+class RecordingLessonIndex(EmptyLessonIndex):
+    def __init__(self) -> None:
+        self.searches: list[tuple[str, int, str | None, int]] = []
+
+    async def search(
+        self,
+        query: str,
+        grade_level: int,
+        *,
+        lesson_topic: str | None = None,
+        top_k: int = 4,
+    ) -> list[AIRetrievedSource]:
+        self.searches.append((query, grade_level, lesson_topic, top_k))
+        return [
+            AIRetrievedSource(
+                source_id="science-source-1",
+                document_id="science-test",
+                document_title="Science lessons",
+                page_number=7,
+                content="Living things grow and need air, water, and food.",
+                grade_level=grade_level,
+                lesson_number=1,
+                lesson_title="Living and Non-living Things",
+            )
+        ]
+
+
 class RelevantLessonIndex(EmptyLessonIndex):
     def __init__(self) -> None:
         self.current_lesson_queries: list[tuple[str, str, int]] = []
@@ -293,6 +320,7 @@ def _client(
     provider: CountingProvider | None = None,
     lesson_index: EmptyLessonIndex | None = None,
     speech_provider: FakeSpeechProvider | None = None,
+    science_lesson_index: EmptyLessonIndex | None = None,
 ) -> tuple[TestClient, CountingProvider]:
     model_provider = provider or CountingProvider()
     app = create_app(
@@ -304,6 +332,7 @@ def _client(
         run_store=MemoryRunStore(),
         speech_provider=speech_provider,
         lesson_index=lesson_index or EmptyLessonIndex(),
+        science_lesson_index=science_lesson_index,
     )
     return TestClient(app), model_provider
 
@@ -340,6 +369,31 @@ def test_lesson_start_matches_backend_json_contract() -> None:
     }
     assert body["mcqs"] == []
     assert provider.calls == 1
+
+
+def test_science_lesson_uses_science_index_and_science_teacher_prompt() -> None:
+    payload = _request()
+    payload["teacher_bot_id"] = "teacher_science"
+    payload["subject_id"] = "subject_science"
+    science_index = RecordingLessonIndex()
+    client, provider = _client(science_lesson_index=science_index)
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert provider.requests[0].teacher_bot_id == "teacher_science"
+    assert provider.requests[0].subject_id == "subject_science"
+    assert provider.requests[0].retrieved_context[0].source_id == "science-source-1"
+    assert len(science_index.searches) == 1
+    assert science_index.searches[0][1] == 5
+    prompt = _system_prompt(provider.requests[0])
+    assert "Science teacher" in prompt
+    assert "Mathematics teacher" not in prompt
 
 
 def test_lesson_turn_uses_saved_lesson_state_contract() -> None:

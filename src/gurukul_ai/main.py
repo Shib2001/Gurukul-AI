@@ -27,7 +27,7 @@ from gurukul_ai.providers import (
     SpeechProvider,
     to_run_response,
 )
-from gurukul_ai.retrieval import MathsPdfIndex
+from gurukul_ai.retrieval import LessonPdfIndex, MathsPdfIndex
 from gurukul_ai.schemas import (
     AIChatRunRequest,
     AIChatRunResponse,
@@ -66,6 +66,7 @@ def create_app(
     embeddings: Embeddings | None = None,
     vector_db_client: QdrantClient | None = None,
     lesson_index: MathsPdfIndex | None = None,
+    science_lesson_index: LessonPdfIndex | None = None,
 ) -> FastAPI:
     service_settings = settings or get_settings()
 
@@ -114,8 +115,15 @@ def create_app(
                 )
             )
 
-            if lesson_index is not None:
-                application.state.lesson_index = lesson_index
+            if lesson_index is not None or science_lesson_index is not None:
+                application.state.lesson_indexes = {}
+                if lesson_index is not None:
+                    application.state.lesson_indexes["subject_math"] = lesson_index
+                    application.state.lesson_index = lesson_index
+                if science_lesson_index is not None:
+                    application.state.lesson_indexes["subject_science"] = (
+                        science_lesson_index
+                    )
             else:
                 if embeddings is not None:
                     embedding_function = embeddings
@@ -123,7 +131,7 @@ def create_app(
                     api_key = service_settings.OPENROUTER_API_KEY.get_secret_value()
                     if not api_key or api_key.startswith("replace"):
                         raise RuntimeError(
-                            "A real OPENROUTER_API_KEY is required to index Maths.pdf"
+                            "A real OPENROUTER_API_KEY is required to index lesson PDFs"
                         )
                     embedding_function = OpenAIEmbeddings(
                         model=service_settings.OPENROUTER_EMBEDDING_MODEL,
@@ -143,17 +151,37 @@ def create_app(
                             or None
                         ),
                     )
-                application.state.lesson_index = await MathsPdfIndex.from_pdf(
+                math_index = await MathsPdfIndex.from_pdf(
                     service_settings.MATHS_PDF_PATH,
                     embedding_function,
                     qdrant_client,
                     collection_name=service_settings.QDRANT_COLLECTION_NAME,
+                    subject_name="Mathematics",
+                    document_prefix="maths",
                     embedding_id=(
                         f"{service_settings.EMBEDDING_PROVIDER}:"
                         f"{service_settings.OPENROUTER_BASE_URL}:"
                         f"{service_settings.OPENROUTER_EMBEDDING_MODEL}"
                     ),
                 )
+                science_index = await LessonPdfIndex.from_pdf(
+                    service_settings.SCIENCE_PDF_PATH,
+                    embedding_function,
+                    qdrant_client,
+                    collection_name=service_settings.SCIENCE_QDRANT_COLLECTION_NAME,
+                    subject_name="Science",
+                    document_prefix="science",
+                    embedding_id=(
+                        f"{service_settings.EMBEDDING_PROVIDER}:"
+                        f"{service_settings.OPENROUTER_BASE_URL}:"
+                        f"{service_settings.OPENROUTER_EMBEDDING_MODEL}"
+                    ),
+                )
+                application.state.lesson_index = math_index
+                application.state.lesson_indexes = {
+                    "subject_math": math_index,
+                    "subject_science": science_index,
+                }
             yield
         finally:
             await application.state.http_client.aclose()
@@ -353,7 +381,16 @@ def create_app(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                 )
             grade_level = int(payload.student_context.grade_level)
-            lesson_index: MathsPdfIndex = request.app.state.lesson_index
+            lesson_index: LessonPdfIndex | None = request.app.state.lesson_indexes.get(
+                payload.subject_id
+            )
+            if lesson_index is None:
+                raise ProviderFailure(
+                    "AI_INVALID_REQUEST",
+                    "Lesson material is not configured for this subject.",
+                    False,
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                )
             if latest_student_message:
                 if practice_quiz_requested:
                     sources = await lesson_index.search(
@@ -430,7 +467,7 @@ def create_app(
                         lesson_topic,
                         (
                             f"Grade {payload.student_context.grade_level} "
-                            "Mathematics lesson"
+                            f"{payload.subject_id.removeprefix('subject_').title()} lesson"
                         ),
                     )
                     if part.strip()

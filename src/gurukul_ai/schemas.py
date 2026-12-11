@@ -58,8 +58,8 @@ class AIChatRunRequest(BaseModel):
     operation: Literal["lesson_start", "lesson_turn"] = "lesson_turn"
     user_ref: str = Field(min_length=1, max_length=80)
     conversation_ref: str = Field(min_length=1, max_length=80)
-    teacher_bot_id: Literal["teacher_math"]
-    subject_id: Literal["subject_math"]
+    teacher_bot_id: Literal["teacher_math", "teacher_science"]
+    subject_id: Literal["subject_math", "subject_science"]
     student_context: AIStudentContext
     messages: list[AIChatMessage] = Field(max_length=MAX_CONTEXT_MESSAGES)
     lesson_state: dict[str, object] | None = None

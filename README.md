@@ -46,7 +46,15 @@ Qdrant collection. Later starts reuse the index unless the PDF or embedding
 model changes. Search is filtered to the student's grade, and citations refer
 to the source lesson and PDF page.
 
-For lesson turns, retrieval uses the student's grade and the active lesson.
+For lesson turns, retrieval uses the student's subject, grade, and active
+lesson. Mathematics and Science use separate grade-scoped Qdrant collections:
+`MATHS_PDF_PATH` (default `Maths.pdf`) and `SCIENCE_PDF_PATH` (default
+`Science.pdf`). Their collection names are configured independently with
+`QDRANT_COLLECTION_NAME` and `SCIENCE_QDRANT_COLLECTION_NAME`. The subject and
+teacher IDs select both the matching index and subject-specific teacher prompt;
+session history and lesson state remain stored against the backend's
+subject-specific classroom session.
+
 OpenRouter chat responses are requested in strict JSON Schema format, including
 the allowed lesson phase and next-action values, and are validated again by the
 AI service before being returned.

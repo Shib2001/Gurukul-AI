@@ -22,7 +22,7 @@ MIN_CURRENT_TOPIC_SCORE = 0.60
 MIN_QUESTION_RELEVANCE_SCORE = 0.65
 
 
-class MathsPdfIndex:
+class LessonPdfIndex:
     def __init__(
         self,
         vector_store: QdrantVectorStore,
@@ -31,14 +31,16 @@ class MathsPdfIndex:
         document_title: str,
         lesson_count: int,
         chunk_count: int,
+        subject_name: str,
     ) -> None:
         if chunk_count == 0:
-            raise ValueError("The configured Mathematics PDF contains no lessons")
+            raise ValueError(f"The configured {subject_name} PDF contains no lessons")
         self._vector_store = vector_store
         self._document_id = document_id
         self._document_title = document_title
         self._lesson_count = lesson_count
         self._chunk_count = chunk_count
+        self._subject_name = subject_name
 
     @classmethod
     async def from_pdf(
@@ -49,11 +51,13 @@ class MathsPdfIndex:
         *,
         collection_name: str,
         embedding_id: str,
+        subject_name: str = "Mathematics",
+        document_prefix: str = "maths",
         maximum_bytes: int = 10_000_000,
         maximum_pages: int = 500,
         chunk_size: int = 1000,
         chunk_overlap: int = 150,
-    ) -> "MathsPdfIndex":
+    ) -> "LessonPdfIndex":
         (
             documents_by_grade,
             document_id,
@@ -66,6 +70,8 @@ class MathsPdfIndex:
             maximum_pages,
             chunk_size,
             chunk_overlap,
+            subject_name,
+            document_prefix,
         )
 
         documents = [
@@ -130,6 +136,7 @@ class MathsPdfIndex:
             document_title=document_title,
             lesson_count=lesson_count,
             chunk_count=chunk_count,
+            subject_name=subject_name,
         )
 
     @staticmethod
@@ -139,19 +146,25 @@ class MathsPdfIndex:
         maximum_pages: int,
         chunk_size: int,
         chunk_overlap: int,
+        subject_name: str,
+        document_prefix: str,
     ) -> tuple[dict[int, list[Document]], str, str, int]:
         pdf_bytes = path.read_bytes()
         if not pdf_bytes or len(pdf_bytes) > maximum_bytes:
-            raise ValueError("The Mathematics PDF is empty or exceeds the size limit")
+            raise ValueError(
+                f"The {subject_name} PDF is empty or exceeds the size limit"
+            )
 
         reader = PdfReader(BytesIO(pdf_bytes))
         if reader.is_encrypted:
-            raise ValueError("The configured Mathematics PDF must not be encrypted")
+            raise ValueError(f"The {subject_name} PDF must not be encrypted")
         if len(reader.pages) > maximum_pages:
-            raise ValueError("The configured Mathematics PDF exceeds the page limit")
+            raise ValueError(
+                f"The {subject_name} PDF exceeds the page limit"
+            )
 
         digest = hashlib.sha256(pdf_bytes).hexdigest()
-        document_id = f"maths-{digest[:20]}"
+        document_id = f"{document_prefix}-{digest[:20]}"
         document_title = path.name
         if reader.pages:
             title_lines = [
@@ -205,7 +218,9 @@ class MathsPdfIndex:
                     section = page_text[match.start() : section_end]
                     section = GRADE_FOOTER.sub("", section)
                     section = re.sub(
-                        r"(?m)^\s*Gurukul-AI Mathematics\s*\|.*$", "", section
+                        rf"(?m)^\s*Gurukul-AI {re.escape(subject_name)}\s*\|.*$",
+                        "",
+                        section,
                     )
                     section = section.replace("\x7f", "-").strip()
                     if not section:
@@ -219,7 +234,9 @@ class MathsPdfIndex:
                 active_lesson = active_lessons.get(grade_level)
                 continuation = GRADE_FOOTER.sub("", page_text)
                 continuation = re.sub(
-                    r"(?m)^\s*Gurukul-AI Mathematics\s*\|.*$", "", continuation
+                    rf"(?m)^\s*Gurukul-AI {re.escape(subject_name)}\s*\|.*$",
+                    "",
+                    continuation,
                 )
                 continuation = continuation.replace("\x7f", "-").strip()
                 if active_lesson is not None and continuation:
@@ -251,10 +268,12 @@ class MathsPdfIndex:
                     documents_by_grade.setdefault(grade_level, []).append(chunk)
 
         if extracted_page_count == 0:
-            raise ValueError("No readable text was extracted from the Mathematics PDF")
+            raise ValueError(
+                f"No readable text was extracted from the {subject_name} PDF"
+            )
         if not documents_by_grade:
             raise ValueError(
-                "No grade-tagged lesson sections were found in the Mathematics PDF"
+                f"No grade-tagged lesson sections were found in the {subject_name} PDF"
             )
         return documents_by_grade, document_id, document_title, len(lesson_keys)
 
@@ -273,7 +292,6 @@ class MathsPdfIndex:
     @property
     def chunk_count(self) -> int:
         return self._chunk_count
-
     async def search(
         self,
         query: str,
@@ -383,3 +401,6 @@ class MathsPdfIndex:
             lesson_number=int(document.metadata["lesson_number"]),
             lesson_title=str(document.metadata["lesson_title"]),
         )
+
+
+MathsPdfIndex = LessonPdfIndex
