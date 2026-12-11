@@ -67,6 +67,7 @@ def create_app(
     vector_db_client: QdrantClient | None = None,
     lesson_index: MathsPdfIndex | None = None,
     science_lesson_index: LessonPdfIndex | None = None,
+    english_lesson_index: LessonPdfIndex | None = None,
 ) -> FastAPI:
     service_settings = settings or get_settings()
 
@@ -115,7 +116,11 @@ def create_app(
                 )
             )
 
-            if lesson_index is not None or science_lesson_index is not None:
+            if (
+                lesson_index is not None
+                or science_lesson_index is not None
+                or english_lesson_index is not None
+            ):
                 application.state.lesson_indexes = {}
                 if lesson_index is not None:
                     application.state.lesson_indexes["subject_math"] = lesson_index
@@ -123,6 +128,10 @@ def create_app(
                 if science_lesson_index is not None:
                     application.state.lesson_indexes["subject_science"] = (
                         science_lesson_index
+                    )
+                if english_lesson_index is not None:
+                    application.state.lesson_indexes["subject_english"] = (
+                        english_lesson_index
                     )
             else:
                 if embeddings is not None:
@@ -177,10 +186,24 @@ def create_app(
                         f"{service_settings.OPENROUTER_EMBEDDING_MODEL}"
                     ),
                 )
+                english_index = await LessonPdfIndex.from_pdf(
+                    service_settings.ENGLISH_PDF_PATH,
+                    embedding_function,
+                    qdrant_client,
+                    collection_name=service_settings.ENGLISH_QDRANT_COLLECTION_NAME,
+                    subject_name="English",
+                    document_prefix="english",
+                    embedding_id=(
+                        f"{service_settings.EMBEDDING_PROVIDER}:"
+                        f"{service_settings.OPENROUTER_BASE_URL}:"
+                        f"{service_settings.OPENROUTER_EMBEDDING_MODEL}"
+                    ),
+                )
                 application.state.lesson_index = math_index
                 application.state.lesson_indexes = {
                     "subject_math": math_index,
                     "subject_science": science_index,
+                    "subject_english": english_index,
                 }
             yield
         finally:

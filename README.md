@@ -1,9 +1,9 @@
 # Gurukul AI Service
 
-The AI service provides internal Mathematics tutoring to Gurukul-Backend. It
-retrieves grade-specific passages from `Maths.pdf` using LangChain embeddings
-and Qdrant, then sends those passages to the configured chat model to ground
-the answer and citations.
+The AI service provides internal subject-specific tutoring to Gurukul-Backend.
+It retrieves grade-specific passages from the configured subject PDF using
+LangChain embeddings and Qdrant, then sends those passages to the configured
+chat model to ground the answer and citations.
 
 ## Local setup
 
@@ -40,20 +40,21 @@ the answer and citations.
    uv run uvicorn gurukul_ai.main:app --host 0.0.0.0 --port 8001 --reload
    ```
 
-On the first start, the AI service parses `Maths.pdf`, splits lessons into
-overlapping chunks, requests embeddings, and saves them in the persistent
-Qdrant collection. Later starts reuse the index unless the PDF or embedding
-model changes. Search is filtered to the student's grade, and citations refer
-to the source lesson and PDF page.
+On the first start, the AI service parses each configured subject PDF, splits
+lessons into overlapping chunks, requests embeddings, and saves them in the
+persistent Qdrant collections. Later starts reuse each index unless its PDF or
+the embedding model changes. Search is filtered to the student's grade, and
+citations refer to the source lesson and PDF page.
 
 For lesson turns, retrieval uses the student's subject, grade, and active
-lesson. Mathematics and Science use separate grade-scoped Qdrant collections:
+lesson. Mathematics, Science, and English use separate grade-scoped Qdrant collections:
 `MATHS_PDF_PATH` (default `Maths.pdf`) and `SCIENCE_PDF_PATH` (default
-`Science.pdf`). Their collection names are configured independently with
-`QDRANT_COLLECTION_NAME` and `SCIENCE_QDRANT_COLLECTION_NAME`. The subject and
-teacher IDs select both the matching index and subject-specific teacher prompt;
-session history and lesson state remain stored against the backend's
-subject-specific classroom session.
+`Science.pdf`) and `ENGLISH_PDF_PATH` (default `English.pdf`). Their collection
+names are configured independently with `QDRANT_COLLECTION_NAME`,
+`SCIENCE_QDRANT_COLLECTION_NAME`, and `ENGLISH_QDRANT_COLLECTION_NAME`. The
+subject and teacher IDs select both the matching index and subject-specific
+teacher prompt; session history and lesson state remain stored against the
+backend's subject-specific classroom session.
 
 OpenRouter chat responses are requested in strict JSON Schema format, including
 the allowed lesson phase and next-action values, and are validated again by the

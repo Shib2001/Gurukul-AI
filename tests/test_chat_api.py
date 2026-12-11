@@ -102,7 +102,11 @@ class CompletedLessonProvider(CountingProvider):
                         "correct_option_id": "A",
                         "hint": "Look for the shared unit.",
                         "explanation": "This follows from the lesson passage.",
-                        "citation_ids": ["maths-source-1"],
+                        "citation_ids": [
+                            request.retrieved_context[0].source_id
+                            if request.retrieved_context
+                            else "maths-source-1"
+                        ],
                     }
                     for index in range(1, self.question_count + 1)
                 ],
@@ -149,7 +153,8 @@ class EmptyLessonIndex:
 
 
 class RecordingLessonIndex(EmptyLessonIndex):
-    def __init__(self) -> None:
+    def __init__(self, subject_name: str = "Science") -> None:
+        self.subject_name = subject_name
         self.searches: list[tuple[str, int, str | None, int]] = []
 
     async def search(
@@ -163,14 +168,22 @@ class RecordingLessonIndex(EmptyLessonIndex):
         self.searches.append((query, grade_level, lesson_topic, top_k))
         return [
             AIRetrievedSource(
-                source_id="science-source-1",
-                document_id="science-test",
-                document_title="Science lessons",
+                source_id=f"{self.subject_name.casefold()}-source-1",
+                document_id=f"{self.subject_name.casefold()}-test",
+                document_title=f"{self.subject_name} lessons",
                 page_number=7,
-                content="Living things grow and need air, water, and food.",
+                content=(
+                    "A sentence expresses a complete thought."
+                    if self.subject_name == "English"
+                    else "Living things grow and need air, water, and food."
+                ),
                 grade_level=grade_level,
                 lesson_number=1,
-                lesson_title="Living and Non-living Things",
+                lesson_title=(
+                    "Writing Clear Sentences"
+                    if self.subject_name == "English"
+                    else "Living and Non-living Things"
+                ),
             )
         ]
 
@@ -321,6 +334,7 @@ def _client(
     lesson_index: EmptyLessonIndex | None = None,
     speech_provider: FakeSpeechProvider | None = None,
     science_lesson_index: EmptyLessonIndex | None = None,
+    english_lesson_index: EmptyLessonIndex | None = None,
 ) -> tuple[TestClient, CountingProvider]:
     model_provider = provider or CountingProvider()
     app = create_app(
@@ -333,6 +347,7 @@ def _client(
         speech_provider=speech_provider,
         lesson_index=lesson_index or EmptyLessonIndex(),
         science_lesson_index=science_lesson_index,
+        english_lesson_index=english_lesson_index,
     )
     return TestClient(app), model_provider
 
@@ -393,6 +408,32 @@ def test_science_lesson_uses_science_index_and_science_teacher_prompt() -> None:
     assert science_index.searches[0][1] == 5
     prompt = _system_prompt(provider.requests[0])
     assert "Science teacher" in prompt
+    assert "Mathematics teacher" not in prompt
+
+
+def test_english_lesson_uses_english_index_and_english_teacher_prompt() -> None:
+    payload = _request()
+    payload["teacher_bot_id"] = "teacher_english"
+    payload["subject_id"] = "subject_english"
+    english_index = RecordingLessonIndex("English")
+    client, provider = _client(english_lesson_index=english_index)
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert provider.requests[0].teacher_bot_id == "teacher_english"
+    assert provider.requests[0].subject_id == "subject_english"
+    assert provider.requests[0].retrieved_context[0].source_id == "english-source-1"
+    assert len(english_index.searches) == 1
+    assert english_index.searches[0][1] == 5
+    prompt = _system_prompt(provider.requests[0])
+    assert "English teacher" in prompt
+    assert "Teach English skills" in prompt
     assert "Mathematics teacher" not in prompt
 
 
@@ -617,6 +658,46 @@ def test_independent_practice_quiz_retrieves_for_grade_and_returns_mcq_citations
     assert len(response.json()["mcqs"]) == 4
     assert response.json()["citations"][0]["source_id"] == "maths-source-1"
     assert response.json()["mcqs"][0]["hint"]
+
+
+def test_english_independent_practice_uses_english_index_and_prompt() -> None:
+    payload = _request("lesson_turn")
+    payload["teacher_bot_id"] = "teacher_english"
+    payload["subject_id"] = "subject_english"
+    payload["lesson_state"] = {
+        "topic": "Grade 5 English curriculum topics, concepts, and worked examples",
+        "practice_quiz_requested": True,
+        "practice_question_count": 4,
+    }
+    english_index = RecordingLessonIndex("English")
+    client, provider = _client(
+        provider=CompletedLessonProvider(4),
+        english_lesson_index=english_index,
+    )
+
+    with client:
+        response = client.post(
+            "/internal/v1/chat/runs",
+            json=payload,
+            headers=_headers(payload),
+        )
+
+    assert response.status_code == 200
+    assert provider.requests[0].subject_id == "subject_english"
+    assert english_index.searches == [
+        (
+            "Grade 5 English curriculum topics, concepts, and worked examples",
+            5,
+            None,
+            8,
+        )
+    ]
+    assert provider.requests[0].retrieved_context[0].source_id == "english-source-1"
+    assert response.json()["mcqs"][0]["citation_ids"] == ["english-source-1"]
+    assert response.json()["citations"][0]["source_id"] == "english-source-1"
+    prompt = _system_prompt(provider.requests[0])
+    assert "English teacher" in prompt
+    assert "English PDF passages" in prompt
 
 
 def test_independent_practice_quiz_supports_ten_questions() -> None:
@@ -860,7 +941,7 @@ def test_openrouter_speech_provider_uses_configured_model_and_voice(
     assert observed["body"] == {
         "model": "test/tts",
         "input": (
-            "Speak as an older male mathematics teacher, with a warm, calm, "
+            "Speak as an older male teacher, with a warm, calm, "
             "clear voice and gentle, unhurried pacing. Read this response "
             "naturally: Hello, learner."
         ),

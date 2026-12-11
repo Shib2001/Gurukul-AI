@@ -118,6 +118,33 @@ class MathsPdfIndexTests(unittest.TestCase):
             any("living" in result.lesson_title.casefold() for result in results)
         )
 
+    def test_english_pdf_indexes_grade_scoped_lesson_content(self) -> None:
+        client = QdrantClient(":memory:")
+        try:
+            index = asyncio.run(
+                MathsPdfIndex.from_pdf(
+                    Path("English.pdf"),
+                    DeterministicEmbeddings(),
+                    client,
+                    collection_name="test_english_pdf",
+                    embedding_id="test-embedding-model",
+                    subject_name="English",
+                    document_prefix="english",
+                )
+            )
+            results = asyncio.run(index.search("nouns sentences capital letters", 1))
+        finally:
+            client.close()
+
+        self.assertTrue(results)
+        self.assertTrue(all(result.grade_level == 1 for result in results))
+        self.assertTrue(
+            all(result.document_id.startswith("english-") for result in results)
+        )
+        self.assertTrue(
+            any("sentence" in result.lesson_title.casefold() for result in results)
+        )
+
     def test_existing_qdrant_index_is_reused_without_reembedding(self) -> None:
         client = QdrantClient(":memory:")
         embeddings = DeterministicEmbeddings()

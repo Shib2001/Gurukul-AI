@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     OPENROUTER_EMBEDDING_MODEL: str = "openai/text-embedding-3-small"
     MATHS_PDF_PATH: Path = Path("Maths.pdf")
     SCIENCE_PDF_PATH: Path = Path("Science.pdf")
+    ENGLISH_PDF_PATH: Path = Path("English.pdf")
     QDRANT_URL: str = "http://localhost:6333"
     QDRANT_API_KEY: SecretStr = SecretStr("")
     QDRANT_COLLECTION_NAME: str = Field(
@@ -38,6 +39,12 @@ class Settings(BaseSettings):
     )
     SCIENCE_QDRANT_COLLECTION_NAME: str = Field(
         default="gurukul_science_lessons",
+        min_length=1,
+        max_length=100,
+        pattern=r"^[a-zA-Z0-9_-]+$",
+    )
+    ENGLISH_QDRANT_COLLECTION_NAME: str = Field(
+        default="gurukul_english_lessons",
         min_length=1,
         max_length=100,
         pattern=r"^[a-zA-Z0-9_-]+$",
